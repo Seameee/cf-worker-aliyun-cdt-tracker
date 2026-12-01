@@ -1,0 +1,29 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "aliyun-cdt-tracker",
+  "main": "src/index.js",
+  "compatibility_date": "2024-04-05",
+  "triggers": {
+    "crons": ["*/10 * * * *"]
+  },
+  "kv_namespaces": [
+    {
+      "binding": "STATE",
+      "id": "7e441022cdb6448b882569c832a4eb78"
+    }
+  ],
+  "services": [
+    {
+      "binding": "WEBHOOK_RELAY",
+      "service": "wecom-webhook-relay"
+    }
+  ],
+  "vars": {
+    "REGION_ID": "ap-northeast-1",
+    "ECS_INSTANCE_ID": "i-6weastbpfzlc66fy7jft",
+    "STOP_ON_TRAFFIC_THRESHOLD": "true",
+    "TRAFFIC_ALERT_LEVELS_GB": "100,180",
+    "TRAFFIC_RESET_TIMEZONE": "Asia/Shanghai",
+    "TRAFFIC_THRESHOLD_GB": "180"
+  }
+}
