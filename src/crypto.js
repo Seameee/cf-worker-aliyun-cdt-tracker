@@ -45,6 +45,14 @@ export function timingSafeEqual(a, b) {
   return diff === 0;
 }
 
+// Constant-time comparison for secrets that arrive as strings (API tokens).
+export function timingSafeStringEqual(a, b) {
+  const x = encoder.encode(String(a ?? ""));
+  const y = encoder.encode(String(b ?? ""));
+  if (x.length !== y.length) return false;
+  return timingSafeEqual(x, y);
+}
+
 export async function hashPassword(password) {
   const salt = crypto.getRandomValues(new Uint8Array(16));
   const keyMaterial = await crypto.subtle.importKey(
@@ -173,6 +181,47 @@ export async function verifySessionToken(env, token, expectedEpoch = 0) {
     if (Number(data.exp || 0) < Math.floor(Date.now() / 1000)) return null;
     if (Number(data.e || 0) !== Number(expectedEpoch || 0)) return null;
     return data.u;
+  } catch {
+    return null;
+  }
+}
+
+// Short-lived, signed, purpose-scoped tokens (MFA step-up, pending login, WebAuthn
+// challenges). Signed with a domain-separated HMAC so a token can never be replayed
+// as a session cookie or in another flow.
+const TOKEN_DOMAIN = "cdt-token-v1:";
+
+function concatBytes(a, b) {
+  const out = new Uint8Array(a.length + b.length);
+  out.set(a, 0);
+  out.set(b, a.length);
+  return out;
+}
+
+export async function issueSignedPayload(env, payload, ttlSeconds) {
+  const keyBytes = await getOrCreateMasterKeyBytes(env);
+  const body = JSON.stringify({
+    ...payload,
+    exp: Math.floor(Date.now() / 1000) + Math.max(30, Number(ttlSeconds) || 300)
+  });
+  const bodyBytes = encoder.encode(body);
+  const sig = await signHmacSha256(keyBytes, concatBytes(encoder.encode(TOKEN_DOMAIN), bodyBytes));
+  return `${toBase64Url(bodyBytes)}.${toBase64Url(sig)}`;
+}
+
+export async function verifySignedPayload(env, token) {
+  if (!token || typeof token !== "string" || !token.includes(".")) return null;
+  try {
+    const [bodyB64, sigB64] = token.split(".", 2);
+    const bodyBytes = fromBase64Url(bodyB64);
+    const sigBytes = fromBase64Url(sigB64);
+    const keyBytes = await getOrCreateMasterKeyBytes(env);
+    const expected = await signHmacSha256(keyBytes, concatBytes(encoder.encode(TOKEN_DOMAIN), bodyBytes));
+    if (!timingSafeEqual(sigBytes, expected)) return null;
+    const data = JSON.parse(decoder.decode(bodyBytes));
+    if (!data || typeof data !== "object") return null;
+    if (Number(data.exp || 0) < Math.floor(Date.now() / 1000)) return null;
+    return data;
   } catch {
     return null;
   }

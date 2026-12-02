@@ -7,11 +7,19 @@ import {
   issueSessionToken,
   verifySessionToken,
   parseCookie,
-  buildSessionCookie
+  buildSessionCookie,
+  issueSignedPayload,
+  verifySignedPayload,
+  encryptSecret,
+  decryptSecret,
+  timingSafeStringEqual
 } from "./crypto.js";
 import {
   getAuth,
   saveAuth,
+  normalizeAuth,
+  describeSecurity,
+  findPasskey,
   getSettings,
   saveSettings,
   listInstancesRaw,
@@ -33,6 +41,24 @@ import {
   sendWebhook
 } from "./monitor.js";
 import { renderAppHtml } from "./ui.js";
+import {
+  generateTotpSecret,
+  verifyTotp,
+  buildOtpAuthUri,
+  formatSecretGrouped,
+  generateRecoveryCodes,
+  hashRecoveryCode
+} from "./totp.js";
+import { qrToSvg } from "./qr.js";
+import {
+  b64uEncode,
+  readClientData,
+  randomChallenge,
+  verifyRegistration,
+  verifyAssertion,
+  expectedOrigin,
+  relyingPartyId
+} from "./webauthn.js";
 
 function json(data, init = {}) {
   return new Response(JSON.stringify(data, null, 2), {
@@ -57,10 +83,19 @@ async function getSessionUser(request, env) {
   const auth = await getAuth(env);
   if (!auth) return { auth: null, user: null };
 
-  // Support optional Bearer token for automation scripts if API_TOKEN env secret is set
+  // Optional Bearer token for automation scripts, enabled by the API_TOKEN secret.
+  // A static token must not silently defeat a second factor, so it stops working
+  // once TOTP or a passkey is configured unless the operator opts in explicitly.
   const authHeader = request.headers.get("authorization") || "";
-  if (env.API_TOKEN && authHeader === `Bearer ${env.API_TOKEN}`) {
-    return { auth, user: auth.username };
+  if (env.API_TOKEN && authHeader.startsWith("Bearer ")) {
+    const mfaActive = Boolean(auth.totp?.enabled) || (Array.isArray(auth.passkeys) && auth.passkeys.length > 0);
+    const allowBypass = String(env.API_TOKEN_BYPASS_MFA || "").toLowerCase() === "true";
+    if (mfaActive && !allowBypass) {
+      return { auth, user: null, reason: "api_token_mfa" };
+    }
+    if (timingSafeStringEqual(authHeader.slice(7), env.API_TOKEN)) {
+      return { auth, user: auth.username };
+    }
   }
 
   const token = parseCookie(request, "cdt_session");
@@ -77,8 +112,76 @@ function isHttps(request) {
   }
 }
 
+// --- Second-factor / WebAuthn helpers ---
+
+const CHALLENGE_TTL_SECONDS = 300;
+const PENDING_TTL_SECONDS = 300;
+const USED_CHALLENGES_KEY = "sys:used_challenges";
+
+async function issueSession(env, auth, request, extra = {}) {
+  const token = await issueSessionToken(env, auth.username, auth.epoch || 0);
+  return json(
+    { ok: true, username: auth.username, ...extra },
+    { headers: { "set-cookie": buildSessionCookie(token, { secure: isHttps(request) }) } }
+  );
+}
+
+// A WebAuthn challenge must be raw bytes the browser can decode (base64url), so the
+// signed proof travels separately instead of being embedded in the challenge string.
+async function issueChallenge(env, type) {
+  const challenge = randomChallenge(32);
+  const state = await issueSignedPayload(
+    env,
+    { k: "chal", t: type, n: challenge },
+    CHALLENGE_TTL_SECONDS
+  );
+  return { challenge, state };
+}
+
+// WebAuthn challenges are stateless (HMAC signed). A used nonce is remembered for a
+// short while so a captured assertion cannot be replayed. Only successful logins
+// write to KV, so this cannot be used to burn the free-tier write quota.
+async function challengeAlreadyUsed(env, challengePayload) {
+  if (!env.STATE) return false;
+  const raw = await env.STATE.get(USED_CHALLENGES_KEY);
+  return String(raw || "")
+    .split(",")
+    .filter(Boolean)
+    .includes(challengePayload.n);
+}
+
+async function markChallengeUsed(env, challengePayload) {
+  if (!env.STATE) return;
+  const raw = await env.STATE.get(USED_CHALLENGES_KEY);
+  const list = String(raw || "").split(",").filter(Boolean);
+  if (!list.includes(challengePayload.n)) list.push(challengePayload.n);
+  while (list.length > 40) list.shift();
+  await env.STATE.put(USED_CHALLENGES_KEY, list.join(","));
+}
+
+async function consumeChallenge(env, stateToken, expectedChallenge, expectedType) {
+  const payload = await verifySignedPayload(env, stateToken);
+  if (!payload || payload.k !== "chal" || payload.t !== expectedType || !payload.n) return null;
+  if (payload.n !== String(expectedChallenge || "")) return null;
+  if (await challengeAlreadyUsed(env, payload)) return null;
+  return payload;
+}
+
+async function requirePassword(auth, body) {
+  const password = String(body?.password || "");
+  if (!password) return "请输入当前密码";
+  if (!(await verifyPassword(password, auth.passwordHash))) return "当前密码不正确";
+  return "";
+}
+
+async function decryptTotpSecret(env, auth) {
+  const stored = auth?.totp?.secretEnc;
+  if (!stored) throw new Error("TOTP 密钥不存在");
+  return decryptSecret(env, stored);
+}
+
 export default {
-  async scheduled(event, env, ctx) {
+  async scheduled(_event, env, ctx) {
     ctx.waitUntil(
       reconcileAll(env, { source: "cron" }).catch((err) => {
         console.error("Scheduled reconcile failed:", err);
@@ -105,11 +208,18 @@ export default {
       // --- Public Auth Endpoints ---
       if (path === "/api/auth/status" && method === "GET") {
         const { auth, user } = await getSessionUser(request, env);
+        const safeAuth = normalizeAuth(auth);
         return json({
           ok: true,
           initialized: Boolean(auth),
           authenticated: Boolean(user),
-          username: user || ""
+          username: user || "",
+          // Only booleans are exposed: enough for the login page to pick the right
+          // flow without telling an anonymous visitor anything sensitive.
+          mfa: {
+            totp: Boolean(safeAuth?.totp?.enabled),
+            passkey: (safeAuth?.passkeys || []).length > 0
+          }
         });
       }
 
@@ -148,7 +258,7 @@ export default {
       }
 
       if (path === "/api/auth/login" && method === "POST") {
-        const auth = await getAuth(env);
+        const auth = normalizeAuth(await getAuth(env));
         if (!auth) {
           return json({ ok: false, error: "尚未初始化管理员账号" }, { status: 400 });
         }
@@ -160,11 +270,191 @@ export default {
         if (!valid) {
           return json({ ok: false, error: "用户名或密码错误" }, { status: 401 });
         }
-        const token = await issueSessionToken(env, auth.username, auth.epoch || 0);
-        return json(
-          { ok: true, username: auth.username },
-          { headers: { "set-cookie": buildSessionCookie(token, { secure: isHttps(request) }) } }
+
+        // Second factor required: issue a short-lived pending token instead of a session.
+        if (auth.totp?.enabled) {
+          const inlineCode = String(body.totp || "").trim();
+          if (!inlineCode) {
+            const pending = await issueSignedPayload(
+              env,
+              { k: "mfa", u: auth.username, e: auth.epoch || 0 },
+              PENDING_TTL_SECONDS
+            );
+            return json({ ok: true, mfa: "totp", pending });
+          }
+          const result = await verifyTotp(await decryptTotpSecret(env, auth), inlineCode);
+          if (!result.valid) {
+            return json({ ok: false, error: "动态验证码不正确", mfa: "totp" }, { status: 401 });
+          }
+          if (auth.totp.lastStep && result.step <= Number(auth.totp.lastStep)) {
+            return json(
+              { ok: false, error: "该验证码已被使用，请等待下一个验证码", mfa: "totp" },
+              { status: 401 }
+            );
+          }
+          auth.totp.lastStep = result.step;
+          auth.updatedAt = new Date().toISOString();
+          await saveAuth(env, auth);
+        }
+
+        return issueSession(env, auth, request);
+      }
+
+      // --- Second factor verification (password already verified) ---
+      if (path === "/api/auth/totp" && method === "POST") {
+        const body = await readBody(request);
+        const pending = await verifySignedPayload(env, String(body.pending || ""));
+        if (!pending || pending.k !== "mfa") {
+          return json({ ok: false, error: "登录状态已过期，请重新输入密码" }, { status: 401 });
+        }
+        const auth = normalizeAuth(await getAuth(env));
+        if (!auth || Number(pending.e || 0) !== Number(auth.epoch || 0)) {
+          return json({ ok: false, error: "登录状态已过期，请重新输入密码" }, { status: 401 });
+        }
+        if (!auth.totp?.enabled) {
+          return json({ ok: false, error: "该账号未启用两步验证" }, { status: 400 });
+        }
+        const result = await verifyTotp(await decryptTotpSecret(env, auth), String(body.code || ""));
+        if (!result.valid) {
+          return json({ ok: false, error: "动态验证码不正确" }, { status: 401 });
+        }
+        if (auth.totp.lastStep && result.step <= Number(auth.totp.lastStep)) {
+          return json({ ok: false, error: "该验证码已被使用，请等待下一个验证码" }, { status: 401 });
+        }
+        auth.totp.lastStep = result.step;
+        auth.updatedAt = new Date().toISOString();
+        await saveAuth(env, auth);
+        await appendEvent(env, { level: "ok", kind: "auth", title: "管理员通过 TOTP 两步验证登录" });
+        return issueSession(env, auth, request);
+      }
+
+      if (path === "/api/auth/recovery" && method === "POST") {
+        const body = await readBody(request);
+        const pending = await verifySignedPayload(env, String(body.pending || ""));
+        if (!pending || pending.k !== "mfa") {
+          return json({ ok: false, error: "登录状态已过期，请重新输入密码" }, { status: 401 });
+        }
+        const auth = normalizeAuth(await getAuth(env));
+        if (!auth || Number(pending.e || 0) !== Number(auth.epoch || 0)) {
+          return json({ ok: false, error: "登录状态已过期，请重新输入密码" }, { status: 401 });
+        }
+        const hashes = Array.isArray(auth.recovery?.hashes) ? auth.recovery.hashes : [];
+        if (!hashes.length) {
+          return json({ ok: false, error: "未启用恢复码" }, { status: 400 });
+        }
+        const candidate = await hashRecoveryCode(body.code);
+        const index = hashes.indexOf(candidate);
+        if (index === -1) {
+          return json({ ok: false, error: "恢复码无效或已被使用" }, { status: 401 });
+        }
+        hashes.splice(index, 1);
+        auth.recovery = { ...auth.recovery, hashes };
+        auth.updatedAt = new Date().toISOString();
+        await saveAuth(env, auth);
+        await appendEvent(env, {
+          level: "warn",
+          kind: "auth",
+          title: "管理员使用恢复码登录",
+          detail: `剩余恢复码 ${hashes.length} 个`
+        });
+        return issueSession(env, auth, request, { recoveryCodesRemaining: hashes.length });
+      }
+
+      // --- Passkey (WebAuthn) login ---
+      if (path === "/api/auth/passkey/options" && method === "POST") {
+        const auth = normalizeAuth(await getAuth(env));
+        if (!auth) return json({ ok: false, error: "尚未初始化管理员账号" }, { status: 400 });
+        const passkeys = auth.passkeys || [];
+        if (!passkeys.length) {
+          return json({ ok: false, error: "尚未绑定任何 Passkey" }, { status: 400 });
+        }
+        const { challenge, state } = await issueChallenge(env, "auth");
+        return json({
+          ok: true,
+          challenge,
+          challengeState: state,
+          options: {
+            publicKey: {
+              challenge,
+              rpId: relyingPartyId(url),
+              timeout: 60000,
+              userVerification: "required",
+              allowCredentials: passkeys.map((p) => ({
+                type: "public-key",
+                id: p.id,
+                ...(Array.isArray(p.transports) && p.transports.length
+                  ? { transports: p.transports }
+                  : {})
+              }))
+            }
+          }
+        });
+      }
+
+      if (path === "/api/auth/passkey/verify" && method === "POST") {
+        const auth = normalizeAuth(await getAuth(env));
+        if (!auth) return json({ ok: false, error: "尚未初始化管理员账号" }, { status: 400 });
+        const body = await readBody(request);
+        const credential = body.credential || body;
+
+        let clientData;
+        try {
+          clientData = readClientData(credential.clientDataJSON);
+        } catch (err) {
+          return json({ ok: false, error: err.message }, { status: 400 });
+        }
+        const challengePayload = await consumeChallenge(
+          env,
+          String(body.challengeState || ""),
+          String(clientData.challenge || ""),
+          "auth"
         );
+        if (!challengePayload) {
+          return json({ ok: false, error: "challenge 无效或已过期，请重新尝试" }, { status: 401 });
+        }
+
+        const passkey = findPasskey(auth, String(credential.id || ""));
+        if (!passkey) return json({ ok: false, error: "找不到对应的 Passkey" }, { status: 401 });
+
+        const bound = auth.webauthn;
+        const origin = expectedOrigin(url);
+        const rpId = relyingPartyId(url);
+        if (bound && (bound.origin !== origin || bound.rpId !== rpId)) {
+          return json(
+            {
+              ok: false,
+              error: `Passkey 已绑定到 ${bound.origin}，当前域名不匹配。请用密码登录后重置 Passkey。`
+            },
+            { status: 401 }
+          );
+        }
+
+        try {
+          const result = await verifyAssertion({
+            rpId,
+            origin,
+            challenge: String(clientData.challenge || ""),
+            clientDataJSON: credential.clientDataJSON,
+            authenticatorData: credential.authenticatorData,
+            signature: credential.signature,
+            jwk: passkey.jwk,
+            keyParams: passkey.keyParams,
+            storedSignCount: Number(passkey.signCount || 0)
+          });
+          passkey.signCount = Math.max(Number(passkey.signCount || 0), result.signCount);
+          passkey.lastUsedAt = new Date().toISOString();
+          auth.updatedAt = new Date().toISOString();
+          await saveAuth(env, auth);
+          await markChallengeUsed(env, challengePayload);
+          await appendEvent(env, {
+            level: "ok",
+            kind: "auth",
+            title: `管理员通过 Passkey「${passkey.name || "Passkey"}」登录`
+          });
+          return issueSession(env, auth, request);
+        } catch (err) {
+          return json({ ok: false, error: err.message || "Passkey 验证失败" }, { status: 401 });
+        }
       }
 
       if (path === "/api/auth/logout" && method === "POST") {
@@ -175,9 +465,18 @@ export default {
       }
 
       // --- Authenticated Endpoints ---
-      const { auth, user } = await getSessionUser(request, env);
+      const { auth, user, reason } = await getSessionUser(request, env);
       if (!user) {
-        return json({ ok: false, error: "未登录或会话已过期" }, { status: 401 });
+        return json(
+          {
+            ok: false,
+            error:
+              reason === "api_token_mfa"
+                ? "已启用两步验证，API_TOKEN 已被禁用；如确需自动化访问，请显式设置环境变量 API_TOKEN_BYPASS_MFA=true"
+                : "未登录或会话已过期"
+          },
+          { status: 401 }
+        );
       }
 
       if (path === "/api/auth/password" && method === "POST") {
@@ -199,6 +498,325 @@ export default {
           { ok: true },
           { headers: { "set-cookie": buildSessionCookie(token, { secure: isHttps(request) }) } }
         );
+      }
+
+      // --- Security settings: TOTP + Passkey ---
+      if (path === "/api/security" && method === "GET") {
+        const current = normalizeAuth(auth);
+        return json({
+          ok: true,
+          security: describeSecurity(current),
+          currentOrigin: expectedOrigin(url),
+          currentRpId: relyingPartyId(url)
+        });
+      }
+
+      // Step 1: generate a (not yet active) TOTP secret and its enrolment QR code.
+      if (path === "/api/security/totp/setup" && method === "POST") {
+        const current = normalizeAuth(auth);
+        if (current.totp?.enabled) {
+          return json({ ok: false, error: "两步验证已启用，请先关闭后再重新绑定" }, { status: 400 });
+        }
+        const secret = generateTotpSecret();
+        current.totp = {
+          enabled: false,
+          pendingSecretEnc: await encryptSecret(env, secret),
+          pendingCreatedAt: new Date().toISOString()
+        };
+        current.updatedAt = new Date().toISOString();
+        await saveAuth(env, current);
+
+        const uri = buildOtpAuthUri({ secret, account: current.username });
+        return json({
+          ok: true,
+          secret,
+          secretGrouped: formatSecretGrouped(secret),
+          otpauth: uri,
+          qr: qrToSvg(uri)
+        });
+      }
+
+      // Step 2: prove the authenticator works, then activate TOTP + issue recovery codes.
+      if (path === "/api/security/totp/enable" && method === "POST") {
+        const current = normalizeAuth(auth);
+        const body = await readBody(request);
+        if (current.totp?.enabled) {
+          return json({ ok: false, error: "两步验证已启用" }, { status: 400 });
+        }
+        const pendingEnc = current.totp?.pendingSecretEnc;
+        if (!pendingEnc) {
+          return json({ ok: false, error: "请先获取绑定二维码" }, { status: 400 });
+        }
+        const secret = await decryptSecret(env, pendingEnc);
+        const result = await verifyTotp(secret, String(body.code || ""));
+        if (!result.valid) {
+          return json({ ok: false, error: "验证码不正确，请确认手机时间准确后重试" }, { status: 400 });
+        }
+
+        const codes = generateRecoveryCodes();
+        const hashes = [];
+        for (const code of codes) hashes.push(await hashRecoveryCode(code));
+
+        current.totp = {
+          enabled: true,
+          secretEnc: pendingEnc,
+          enabledAt: new Date().toISOString(),
+          lastStep: 0
+        };
+        current.recovery = { hashes, generatedAt: new Date().toISOString() };
+        current.updatedAt = new Date().toISOString();
+        await saveAuth(env, current);
+        await appendEvent(env, {
+          level: "ok",
+          kind: "auth",
+          title: "管理员启用 TOTP 两步验证",
+          detail: `生成 ${codes.length} 个一次性恢复码`
+        });
+        return json({ ok: true, recoveryCodes: codes });
+      }
+
+      // Disabling a second factor always requires the password plus a live code.
+      // A one-time recovery code is also accepted so that losing the phone does not
+      // leave the account permanently stuck with a factor it can no longer prove.
+      if (path === "/api/security/totp/disable" && method === "POST") {
+        const current = normalizeAuth(auth);
+        const body = await readBody(request);
+        const passwordError = await requirePassword(current, body);
+        if (passwordError) return json({ ok: false, error: passwordError }, { status: 400 });
+        if (!current.totp?.enabled) {
+          return json({ ok: false, error: "尚未启用两步验证" }, { status: 400 });
+        }
+
+        const code = String(body.code || "");
+        const secret = await decryptTotpSecret(env, current);
+        const totpResult = await verifyTotp(secret, code);
+        let verified = totpResult.valid;
+        let usedRecoveryCode = false;
+        if (!verified) {
+          const hashes = Array.isArray(current.recovery?.hashes) ? current.recovery.hashes : [];
+          const index = hashes.indexOf(await hashRecoveryCode(code));
+          if (index !== -1) {
+            hashes.splice(index, 1);
+            current.recovery = { ...current.recovery, hashes };
+            verified = true;
+            usedRecoveryCode = true;
+          }
+        }
+        if (!verified) {
+          return json({ ok: false, error: "动态验证码或恢复码不正确" }, { status: 400 });
+        }
+
+        current.totp = null;
+        current.recovery = null;
+        current.updatedAt = new Date().toISOString();
+        await saveAuth(env, current);
+        await appendEvent(env, {
+          level: "warn",
+          kind: "auth",
+          title: "管理员关闭 TOTP 两步验证",
+          detail: usedRecoveryCode ? "通过一次性恢复码验证" : ""
+        });
+        return json({ ok: true, usedRecoveryCode });
+      }
+
+      if (path === "/api/security/recovery/regenerate" && method === "POST") {
+        const current = normalizeAuth(auth);
+        const body = await readBody(request);
+        const passwordError = await requirePassword(current, body);
+        if (passwordError) return json({ ok: false, error: passwordError }, { status: 400 });
+        if (!current.totp?.enabled) {
+          return json({ ok: false, error: "尚未启用两步验证" }, { status: 400 });
+        }
+        const result = await verifyTotp(await decryptTotpSecret(env, current), String(body.code || ""));
+        if (!result.valid) {
+          const hashes = Array.isArray(current.recovery?.hashes) ? current.recovery.hashes : [];
+          const index = hashes.indexOf(await hashRecoveryCode(String(body.code || "")));
+          if (index === -1) {
+            return json({ ok: false, error: "动态验证码或恢复码不正确" }, { status: 400 });
+          }
+        }
+        const codes = generateRecoveryCodes();
+        const hashes = [];
+        for (const code of codes) hashes.push(await hashRecoveryCode(code));
+        current.recovery = { hashes, generatedAt: new Date().toISOString() };
+        current.updatedAt = new Date().toISOString();
+        await saveAuth(env, current);
+        await appendEvent(env, {
+          level: "warn",
+          kind: "auth",
+          title: "重新生成恢复码",
+          detail: "旧恢复码全部作废"
+        });
+        return json({ ok: true, recoveryCodes: codes });
+      }
+
+      // --- Passkey management ---
+      if (path === "/api/security/passkey/options" && method === "POST") {
+        const current = normalizeAuth(auth);
+        const origin = expectedOrigin(url);
+        const rpId = relyingPartyId(url);
+        if (current.webauthn && (current.webauthn.origin !== origin || current.webauthn.rpId !== rpId)) {
+          return json(
+            {
+              ok: false,
+              error: `Passkey 已绑定到 ${current.webauthn.origin}，当前域名不匹配。请先重置 Passkey 绑定。`
+            },
+            { status: 400 }
+          );
+        }
+        const { challenge, state } = await issueChallenge(env, "reg");
+        const userId = new Uint8Array(
+          await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`cdt:${current.username}`))
+        ).slice(0, 16);
+        return json({
+          ok: true,
+          challenge,
+          challengeState: state,
+          options: {
+            publicKey: {
+              challenge,
+              rp: { name: "Aliyun CDT Tracker", id: rpId },
+              user: {
+                id: b64uEncode(userId),
+                name: current.username,
+                displayName: current.username
+              },
+              pubKeyCredParams: [
+                { type: "public-key", alg: -7 },
+                { type: "public-key", alg: -257 }
+              ],
+              timeout: 120000,
+              attestation: "none",
+              authenticatorSelection: {
+                residentKey: "preferred",
+                userVerification: "required"
+              },
+              excludeCredentials: (current.passkeys || []).map((p) => ({
+                type: "public-key",
+                id: p.id,
+                ...(Array.isArray(p.transports) && p.transports.length ? { transports: p.transports } : {})
+              }))
+            }
+          }
+        });
+      }
+
+      if (path === "/api/security/passkey" && method === "POST") {
+        const current = normalizeAuth(auth);
+        const body = await readBody(request);
+        const credential = body.credential || {};
+        const origin = expectedOrigin(url);
+        const rpId = relyingPartyId(url);
+
+        // Binding a new credential is a persistence primitive: a stolen session alone
+        // must not be enough to add an attacker-controlled passkey.
+        const passwordError = await requirePassword(current, body);
+        if (passwordError) return json({ ok: false, error: passwordError }, { status: 400 });
+
+        let clientData;
+        try {
+          clientData = readClientData(credential.clientDataJSON);
+        } catch (err) {
+          return json({ ok: false, error: err.message }, { status: 400 });
+        }
+        const challengePayload = await consumeChallenge(
+          env,
+          String(body.challengeState || ""),
+          String(clientData.challenge || ""),
+          "reg"
+        );
+        if (!challengePayload) {
+          return json({ ok: false, error: "challenge 无效或已过期，请重新尝试" }, { status: 400 });
+        }
+        if (current.webauthn && (current.webauthn.origin !== origin || current.webauthn.rpId !== rpId)) {
+          return json(
+            { ok: false, error: `Passkey 已绑定到 ${current.webauthn.origin}，当前域名不匹配` },
+            { status: 400 }
+          );
+        }
+
+        try {
+          const verified = await verifyRegistration({
+            rpId,
+            origin,
+            challenge: String(clientData.challenge || ""),
+            clientDataJSON: credential.clientDataJSON,
+            attestationObject: credential.attestationObject,
+            transports: credential.transports
+          });
+          if (findPasskey(current, verified.credentialId)) {
+            return json({ ok: false, error: "该 Passkey 已绑定过了" }, { status: 400 });
+          }
+          const passkeys = current.passkeys || [];
+          if (passkeys.length >= 8) {
+            return json({ ok: false, error: "最多绑定 8 个 Passkey" }, { status: 400 });
+          }
+          passkeys.push({
+            id: verified.credentialId,
+            name: String(body.name || "").trim().slice(0, 32) || "Passkey",
+            jwk: verified.jwk,
+            keyParams: verified.keyParams,
+            alg: verified.alg,
+            signCount: verified.signCount,
+            transports: verified.transports,
+            backupEligible: verified.backupEligible,
+            aaguid: verified.aaguid,
+            createdAt: new Date().toISOString(),
+            lastUsedAt: ""
+          });
+          current.passkeys = passkeys;
+          current.webauthn = { rpId, origin };
+          current.updatedAt = new Date().toISOString();
+          await saveAuth(env, current);
+          await markChallengeUsed(env, challengePayload);
+          await appendEvent(env, {
+            level: "ok",
+            kind: "auth",
+            title: "绑定新的 Passkey",
+            detail: passkeys[passkeys.length - 1].name
+          });
+          return json({ ok: true, security: describeSecurity(current) });
+        } catch (err) {
+          return json({ ok: false, error: err.message || "Passkey 绑定失败" }, { status: 400 });
+        }
+      }
+
+      if (path === "/api/security/passkey/remove" && method === "POST") {
+        const current = normalizeAuth(auth);
+        const body = await readBody(request);
+        const passwordError = await requirePassword(current, body);
+        if (passwordError) return json({ ok: false, error: passwordError }, { status: 400 });
+        const id = String(body.id || "");
+        const remaining = (current.passkeys || []).filter((p) => p.id !== id);
+        if (remaining.length === (current.passkeys || []).length) {
+          return json({ ok: false, error: "Passkey 不存在" }, { status: 404 });
+        }
+        if (!remaining.length && current.totp?.enabled !== true) {
+          return json(
+            { ok: false, error: "删除最后一个 Passkey 前请先启用 TOTP，否则会失去全部两步验证" },
+            { status: 400 }
+          );
+        }
+        current.passkeys = remaining;
+        if (!remaining.length) current.webauthn = null;
+        current.updatedAt = new Date().toISOString();
+        await saveAuth(env, current);
+        await appendEvent(env, { level: "warn", kind: "auth", title: "删除 Passkey" });
+        return json({ ok: true, security: describeSecurity(current) });
+      }
+
+      // Escape hatch when the panel domain changed and the credentials no longer match.
+      if (path === "/api/security/passkey/reset" && method === "POST") {
+        const current = normalizeAuth(auth);
+        const body = await readBody(request);
+        const passwordError = await requirePassword(current, body);
+        if (passwordError) return json({ ok: false, error: passwordError }, { status: 400 });
+        current.passkeys = [];
+        current.webauthn = null;
+        current.updatedAt = new Date().toISOString();
+        await saveAuth(env, current);
+        await appendEvent(env, { level: "warn", kind: "auth", title: "重置全部 Passkey 绑定" });
+        return json({ ok: true, security: describeSecurity(current) });
       }
 
       // Overview dashboard payload

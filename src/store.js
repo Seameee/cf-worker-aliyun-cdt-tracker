@@ -46,6 +46,45 @@ export async function saveAuth(env, auth) {
   await kvPutJson(env, KEY_AUTH, auth);
 }
 
+// Normalises the security-related parts of the admin record so older deployments
+// (which only stored username/passwordHash/epoch) keep working unchanged.
+export function normalizeAuth(auth) {
+  if (!auth) return null;
+  return {
+    ...auth,
+    epoch: Number(auth.epoch || 0),
+    totp: auth.totp && typeof auth.totp === "object" ? auth.totp : null,
+    recovery: auth.recovery && typeof auth.recovery === "object" ? auth.recovery : null,
+    passkeys: Array.isArray(auth.passkeys) ? auth.passkeys : [],
+    webauthn: auth.webauthn && typeof auth.webauthn === "object" ? auth.webauthn : null
+  };
+}
+
+// Client-safe summary of the second-factor configuration.
+export function describeSecurity(auth) {
+  const passkeys = Array.isArray(auth?.passkeys) ? auth.passkeys : [];
+  return {
+    totpEnabled: Boolean(auth?.totp?.enabled),
+    totpEnabledAt: auth?.totp?.enabled ? auth.totp.enabledAt || "" : "",
+    recoveryCodesRemaining: Array.isArray(auth?.recovery?.hashes) ? auth.recovery.hashes.length : 0,
+    passkeyCount: passkeys.length,
+    passkeys: passkeys.map((p) => ({
+      id: p.id,
+      name: p.name || "Passkey",
+      createdAt: p.createdAt || "",
+      lastUsedAt: p.lastUsedAt || "",
+      signCount: Number(p.signCount || 0),
+      backupEligible: Boolean(p.backupEligible)
+    })),
+    webauthnBound: auth?.webauthn ? { rpId: auth.webauthn.rpId, origin: auth.webauthn.origin } : null
+  };
+}
+
+export function findPasskey(auth, id) {
+  const list = Array.isArray(auth?.passkeys) ? auth.passkeys : [];
+  return list.find((p) => p.id === id) || null;
+}
+
 // --- Settings ---
 export async function getSettings(env) {
   const stored = await kvGetJson(env, KEY_SETTINGS, {});

@@ -184,6 +184,8 @@ body {
   border-radius: 10px;
   font-size: 13px;
   font-weight: 500;
+  white-space: nowrap;
+  flex: 0 0 auto;
   cursor: pointer;
   transition: all 0.15s;
 }
@@ -428,6 +430,54 @@ body {
   font-size: 13px;
 }
 
+/* Security settings (TOTP / Passkey) */
+.sec-block {
+  border-top: 1px solid var(--line);
+  padding: 16px 0 6px;
+}
+.sec-block:first-of-type { border-top: none; padding-top: 4px; }
+.sec-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.sec-title { font-size: 13.5px; font-weight: 700; color: var(--ink); }
+.sec-desc { font-size: 12px; color: var(--muted); margin-top: 3px; }
+.qr-wrap {
+  display: inline-block;
+  padding: 10px;
+  background: #fff;
+  border: 1px solid var(--line-strong);
+  border-radius: 12px;
+  line-height: 0;
+}
+.qr-wrap svg { width: 168px; height: 168px; display: block; }
+.code-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 16px;
+  font-family: var(--mono);
+  font-size: 13px;
+  margin: 10px 0;
+}
+.recovery-panel {
+  background: var(--amber-soft);
+  border: 1px solid rgba(168, 100, 8, 0.3);
+  border-radius: 12px;
+  padding: 14px;
+}
+.link-btn {
+  background: none;
+  border: none;
+  padding: 0;
+  font: inherit;
+  color: var(--accent);
+  cursor: pointer;
+  text-decoration: underline;
+}
+
 @media (max-width: 900px) {
   .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .inst-grid { grid-template-columns: 1fr; }
@@ -452,11 +502,11 @@ body {
       </div>
     </div>
     <form id="authForm">
-      <div class="field">
+      <div class="field" id="authUserWrap">
         <label>管理员用户名</label>
         <input class="input" id="authUser" autocomplete="username" required placeholder="例如 admin" />
       </div>
-      <div class="field">
+      <div class="field" id="authPassWrap">
         <label>密码</label>
         <input class="input" id="authPass" type="password" autocomplete="current-password" required placeholder="至少 6 位" />
       </div>
@@ -464,9 +514,53 @@ body {
         <label>确认密码</label>
         <input class="input" id="authPass2" type="password" autocomplete="new-password" placeholder="再次输入密码" />
       </div>
+      <div class="field hidden" id="authTotpWrap">
+        <label>动态验证码</label>
+        <input
+          class="input"
+          id="authTotp"
+          inputmode="numeric"
+          autocomplete="one-time-code"
+          maxlength="6"
+          placeholder="6 位数字"
+          data-1p-ignore
+          data-bwignore
+          data-lpignore="true"
+          data-protonpass-ignore="true"
+          data-dashlane-ignore="true"
+          data-form-type="other"
+        />
+        <div class="small muted" style="margin-top:6px;">
+          验证器 App 中的 6 位码 ·
+          <button type="button" class="link-btn" id="authUseRecovery">使用恢复码</button> ·
+          <button type="button" class="link-btn" id="authBackToPassword">重新输入密码</button>
+        </div>
+      </div>
+      <div class="field hidden" id="authRecoveryWrap">
+        <label>一次性恢复码</label>
+        <input
+          class="input"
+          id="authRecovery"
+          autocomplete="one-time-code"
+          placeholder="XXXX-XXXX-XXXX-XXXX"
+          data-1p-ignore
+          data-bwignore
+          data-lpignore="true"
+          data-protonpass-ignore="true"
+          data-dashlane-ignore="true"
+          data-form-type="other"
+        />
+        <div class="small muted" style="margin-top:6px;">
+          每枚恢复码只能使用一次 ·
+          <button type="button" class="link-btn" id="authUseTotp">改用动态验证码</button> ·
+          <button type="button" class="link-btn" id="authBackToPassword2">重新输入密码</button>
+        </div>
+      </div>
       <div id="authErr" class="small" style="color:var(--red);margin-bottom:10px;"></div>
       <button class="btn btn-primary" style="width:100%;padding:10px;" type="submit" id="authBtn">登录</button>
     </form>
+    <button class="btn hidden" id="btnPasskeyLogin" style="width:100%;padding:10px;margin-top:10px;">🔐 使用 Passkey 登录</button>
+    <div class="small muted hidden" id="passkeyHint" style="margin-top:10px;text-align:center;"></div>
   </div>
 </div>
 
@@ -581,6 +675,87 @@ body {
           </form>
           <div style="margin-top:20px;padding-top:14px;border-top:1px solid var(--line);" class="small muted">
             <b>安全说明：</b>AccessKey Secret 使用 AES-GCM-256 加密存储在 Cloudflare KV 中，面板与 API 永不明文回显。
+          </div>
+        </div>
+
+        <div class="card" style="grid-column:1/-1;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
+            <div>
+              <h3 style="margin:0;font-size:15px;">账户安全 · 两步验证</h3>
+              <div class="small muted" style="margin-top:4px;">面板可以启停云主机与修改账单阈值，强烈建议至少启用一种第二因素。</div>
+            </div>
+            <span class="pill pill-gray" id="secSummary">—</span>
+          </div>
+
+          <!-- TOTP -->
+          <div class="sec-block">
+            <div class="sec-head">
+              <div>
+                <div class="sec-title">动态验证码 (TOTP)</div>
+                <div class="sec-desc" id="totpState">—</div>
+              </div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                <button class="btn btn-sm btn-primary hidden" id="btnTotpStart">启用</button>
+                <button class="btn btn-sm hidden" id="btnTotpRegen">重新生成恢复码</button>
+                <button class="btn btn-sm btn-danger hidden" id="btnTotpDisable">关闭</button>
+              </div>
+            </div>
+
+            <div id="totpSetup" class="hidden" style="margin-top:14px;">
+              <div class="qr-wrap" id="totpQr"></div>
+              <div class="small" style="margin:10px 0 12px;">
+                用验证器 App（Google Authenticator / 1Password / Aegis 等）扫码；若无法扫码，手动输入密钥：
+                <code id="totpSecret" style="font-family:var(--mono);"></code>
+              </div>
+              <div style="display:flex;gap:8px;align-items:center;max-width:440px;">
+                <input
+                  class="input"
+                  id="totpEnableCode"
+                  inputmode="numeric"
+                  maxlength="6"
+                  placeholder="输入 6 位验证码"
+                  style="flex:1;min-width:0;"
+                  data-1p-ignore
+                  data-bwignore
+                  data-lpignore="true"
+                />
+                <button class="btn btn-primary" id="btnTotpEnable">启用</button>
+                <button class="btn" id="btnTotpSetupCancel">取消</button>
+              </div>
+              <div class="small" id="totpSetupErr" style="color:var(--red);margin-top:6px;"></div>
+            </div>
+
+            <div id="secConfirm" class="hidden" style="margin-top:14px;max-width:380px;">
+              <div class="small muted" id="secConfirmHint" style="margin-bottom:8px;"></div>
+              <input class="input" type="password" id="secPassword" autocomplete="current-password" placeholder="当前密码" style="margin-bottom:8px;" />
+              <input class="input hidden" id="secCode" inputmode="numeric" maxlength="6" placeholder="6 位动态验证码" style="margin-bottom:8px;" />
+              <div style="display:flex;gap:8px;">
+                <button class="btn btn-danger" id="btnSecConfirm">确认</button>
+                <button class="btn" id="btnSecCancel">取消</button>
+              </div>
+            </div>
+
+            <div id="recoveryBox" class="hidden" style="margin-top:14px;"></div>
+          </div>
+
+          <!-- Passkey -->
+          <div class="sec-block">
+            <div class="sec-head">
+              <div>
+                <div class="sec-title">Passkey 快捷登录</div>
+                <div class="sec-desc" id="passkeyState">—</div>
+              </div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                <input class="input" id="passkeyName" placeholder="设备名称（可留空）" style="width:170px;" />
+                <button class="btn btn-sm btn-primary" id="btnPasskeyAdd">添加 Passkey</button>
+                <button class="btn btn-sm btn-danger hidden" id="btnPasskeyReset">重置绑定</button>
+              </div>
+            </div>
+            <div id="passkeyList" style="margin-top:10px;"></div>
+            <div class="small muted" style="margin-top:10px;">
+              Passkey 与当前域名绑定（<code id="passkeyOrigin" style="font-family:var(--mono);">—</code>），换域名后需重新绑定；
+              它不依赖密码，也不产生可被窃取的共享密钥。
+            </div>
           </div>
         </div>
       </div>
@@ -716,7 +891,15 @@ body {
 
 <script>
 const $ = (id) => document.getElementById(id);
-let state = { overview: null, authInit: false, tab: "overview" };
+let state = {
+  overview: null,
+  authInit: false,
+  tab: "overview",
+  mfa: { stage: "password", pending: "" },
+  mfaAvailable: { totp: false, passkey: false },
+  security: null,
+  secAction: null
+};
 
 // Theme
 function applyTheme(t) {
@@ -743,59 +926,266 @@ async function api(path, opts = {}) {
   });
   const data = await res.json().catch(() => ({ ok: false, error: "响应解析失败" }));
   if (!res.ok || data.ok === false) {
-    if (res.status === 401 && path !== "/api/auth/login") {
+    // Unauthenticated on a normal endpoint means the session died: reset the login view.
+    // MFA/login endpoints return 401 for "wrong code", which must not reset the flow.
+    const authFlowPaths = [
+      "/api/auth/login",
+      "/api/auth/setup",
+      "/api/auth/totp",
+      "/api/auth/recovery",
+      "/api/auth/passkey/options",
+      "/api/auth/passkey/verify",
+      "/api/auth/status"
+    ];
+    if (res.status === 401 && !authFlowPaths.includes(path)) {
       showAuth(true);
     }
-    throw new Error(data.error || ("HTTP " + res.status));
+    const err = new Error(data.error || ("HTTP " + res.status));
+    err.data = data;
+    err.status = res.status;
+    throw err;
   }
   return data;
 }
 
+// --- base64url helpers for WebAuthn ---
+function bufToB64u(buf) {
+  const bytes = new Uint8Array(buf);
+  let binary = "";
+  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function b64uToBuf(str) {
+  const s = String(str || "").replace(/-/g, "+").replace(/_/g, "/");
+  const binary = atob(s + "=".repeat((4 - (s.length % 4)) % 4));
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes.buffer;
+}
+
+function serializeCredential(cred) {
+  const response = cred.response || {};
+  const out = {
+    id: cred.id,
+    rawId: bufToB64u(cred.rawId),
+    type: cred.type,
+    clientDataJSON: bufToB64u(response.clientDataJSON)
+  };
+  if (response.attestationObject) out.attestationObject = bufToB64u(response.attestationObject);
+  if (response.authenticatorData) out.authenticatorData = bufToB64u(response.authenticatorData);
+  if (response.signature) out.signature = bufToB64u(response.signature);
+  if (response.userHandle) out.userHandle = bufToB64u(response.userHandle);
+  try {
+    if (typeof response.getTransports === "function") out.transports = response.getTransports();
+  } catch {
+    // Firefox may throw here; transports are optional
+  }
+  return out;
+}
+
+function passkeySupported() {
+  return Boolean(window.PublicKeyCredential && navigator.credentials && navigator.credentials.create);
+}
+
 function showAuth(initialized) {
   state.authInit = initialized;
+  state.mfa = { stage: "password", pending: "" };
   $("appView").classList.add("hidden");
   $("authView").classList.remove("hidden");
   $("authErr").textContent = "";
+  $("authTotpWrap").classList.add("hidden");
+  $("authRecoveryWrap").classList.add("hidden");
+  $("authUserWrap").classList.remove("hidden");
+  $("authPassWrap").classList.remove("hidden");
+  $("authTotp").value = "";
+  $("authRecovery").value = "";
+  $("authPass").required = true;
+  $("authBtn").textContent = initialized ? "登录" : "创建并登录";
+  $("passkeyHint").textContent = "";
   if (!initialized) {
     $("authSub").textContent = "首次使用 · 创建管理员账号";
-    $("authBtn").textContent = "创建并登录";
     $("authConfirmWrap").classList.remove("hidden");
+    $("btnPasskeyLogin").classList.add("hidden");
+    $("passkeyHint").classList.add("hidden");
   } else {
     $("authSub").textContent = "登录管理面板";
-    $("authBtn").textContent = "登录";
     $("authConfirmWrap").classList.add("hidden");
+    const canPasskey = Boolean(state.mfaAvailable.passkey) && passkeySupported();
+    $("btnPasskeyLogin").classList.toggle("hidden", !canPasskey);
+    if (state.mfaAvailable.passkey && !passkeySupported()) {
+      $("passkeyHint").textContent = "当前浏览器不支持 Passkey，请使用密码登录";
+      $("passkeyHint").classList.remove("hidden");
+    } else {
+      $("passkeyHint").classList.add("hidden");
+    }
   }
 }
+
+async function enterApp() {
+  $("authPass").value = "";
+  $("authPass2").value = "";
+  $("authTotp").value = "";
+  $("authRecovery").value = "";
+  $("authErr").textContent = "";
+  state.mfa = { stage: "password", pending: "" };
+  $("authView").classList.add("hidden");
+  $("appView").classList.remove("hidden");
+  await loadOverview();
+  loadSecurity().catch(() => {});
+}
+
+$("authUseRecovery").onclick = () => {
+  state.mfa.stage = "recovery";
+  $("authTotpWrap").classList.add("hidden");
+  $("authRecoveryWrap").classList.remove("hidden");
+  $("authBtn").textContent = "使用恢复码登录";
+  $("authRecovery").focus();
+};
+
+$("authUseTotp").onclick = () => {
+  state.mfa.stage = "totp";
+  $("authRecoveryWrap").classList.add("hidden");
+  $("authTotpWrap").classList.remove("hidden");
+  $("authBtn").textContent = "验证并登录";
+  $("authTotp").focus();
+};
+
+function backToPassword() {
+  state.mfa = { stage: "password", pending: "" };
+  $("authTotpWrap").classList.add("hidden");
+  $("authRecoveryWrap").classList.add("hidden");
+  $("authUserWrap").classList.remove("hidden");
+  $("authPassWrap").classList.remove("hidden");
+  $("authTotp").value = "";
+  $("authRecovery").value = "";
+  $("authUser").required = true;
+  $("authPass").required = true;
+  $("authSub").textContent = "登录管理面板";
+  $("authBtn").textContent = "登录";
+  $("authPass").focus();
+}
+
+$("authBackToPassword").onclick = backToPassword;
+$("authBackToPassword2").onclick = backToPassword;
 
 $("authForm").onsubmit = async (e) => {
   e.preventDefault();
   $("authErr").textContent = "";
   const username = $("authUser").value.trim();
   const password = $("authPass").value;
+
   if (!state.authInit) {
     if (password !== $("authPass2").value) {
       $("authErr").textContent = "两次输入的密码不一致";
       return;
     }
+    try {
+      await api("/api/auth/setup", { method: "POST", body: JSON.stringify({ username, password }) });
+      await enterApp();
+    } catch (err) {
+      $("authErr").textContent = err.message;
+    }
+    return;
   }
+
   try {
-    await api(state.authInit ? "/api/auth/login" : "/api/auth/setup", {
+    if (state.mfa.stage === "password") {
+      const res = await api("/api/auth/login", {
+        method: "POST",
+        body: JSON.stringify({ username, password })
+      });
+      if (res.mfa === "totp") {
+        state.mfa = { stage: "totp", pending: res.pending };
+        // At the second-factor step the password fields are irrelevant: hiding them
+        // keeps third-party password managers from attaching their inline icon to a
+        // field that has moved, which used to leave it floating outside the card.
+        $("authUserWrap").classList.add("hidden");
+        $("authPassWrap").classList.add("hidden");
+        $("authUser").required = false;
+        $("authPass").required = false;
+        $("authTotpWrap").classList.remove("hidden");
+        $("authRecoveryWrap").classList.add("hidden");
+        $("authBtn").textContent = "验证并登录";
+        $("authSub").textContent = "两步验证";
+        $("authTotp").focus();
+        return;
+      }
+      await enterApp();
+      return;
+    }
+
+    if (state.mfa.stage === "recovery") {
+      const res = await api("/api/auth/recovery", {
+        method: "POST",
+        body: JSON.stringify({ pending: state.mfa.pending, code: $("authRecovery").value.trim() })
+      });
+      await enterApp();
+      if (typeof res.recoveryCodesRemaining === "number") {
+        toast("已使用恢复码登录，剩余 " + res.recoveryCodesRemaining + " 个");
+      }
+      return;
+    }
+
+    await api("/api/auth/totp", {
       method: "POST",
-      body: JSON.stringify({ username, password })
+      body: JSON.stringify({ pending: state.mfa.pending, code: $("authTotp").value.trim() })
     });
-    $("authPass").value = "";
-    $("authPass2").value = "";
-    $("authView").classList.add("hidden");
-    $("appView").classList.remove("hidden");
-    await loadOverview();
+    await enterApp();
   } catch (err) {
     $("authErr").textContent = err.message;
   }
 };
 
+$("btnPasskeyLogin").onclick = async () => {
+  $("authErr").textContent = "";
+  const btn = $("btnPasskeyLogin");
+  btn.disabled = true;
+  try {
+    const res = await api("/api/auth/passkey/options", { method: "POST" });
+    const publicKey = { ...res.options.publicKey };
+    publicKey.challenge = b64uToBuf(publicKey.challenge);
+    publicKey.allowCredentials = (publicKey.allowCredentials || []).map((c) => ({
+      ...c,
+      id: b64uToBuf(c.id)
+    }));
+    const credential = await navigator.credentials.get({ publicKey });
+    await api("/api/auth/passkey/verify", {
+      method: "POST",
+      body: JSON.stringify({
+        challengeState: res.challengeState,
+        credential: serializeCredential(credential)
+      })
+    });
+    await enterApp();
+  } catch (err) {
+    if (err && err.name === "NotAllowedError") {
+      $("authErr").textContent = "Passkey 验证被取消或超时";
+    } else {
+      $("authErr").textContent = err.message || "Passkey 登录失败";
+    }
+  } finally {
+    btn.disabled = false;
+  }
+};
+
+async function refreshAuthFlags() {
+  try {
+    const s = await api("/api/auth/status");
+    state.mfaAvailable = {
+      totp: Boolean(s.mfa && s.mfa.totp),
+      passkey: Boolean(s.mfa && s.mfa.passkey)
+    };
+    state.authInit = Boolean(s.initialized);
+  } catch {
+    // keep whatever we had; the password form still works
+  }
+}
+
 $("btnLogout").onclick = async () => {
   await api("/api/auth/logout", { method: "POST" }).catch(() => {});
-  showAuth(true);
+  await refreshAuthFlags();
+  showAuth(state.authInit);
 };
 
 // Tabs
@@ -806,6 +1196,7 @@ document.querySelectorAll(".nav-tab").forEach((btn) => {
     ["overview", "instances", "events", "settings"].forEach((t) => {
       $("tab-" + t).classList.toggle("hidden", t !== state.tab);
     });
+    if (state.tab === "settings") loadSecurity().catch(() => {});
   };
 });
 
@@ -1198,15 +1589,276 @@ $("btnClearEvents").onclick = async () => {
   await loadOverview();
 };
 
+// ---------------------------------------------------------------- 账户安全（TOTP / Passkey）
+
+async function loadSecurity() {
+  const data = await api("/api/security");
+  state.security = data.security;
+  // Keep the login page in sync: after enabling TOTP / binding a passkey the user
+  // may log out in this very session, and the passkey button must already be there.
+  state.mfaAvailable = {
+    totp: Boolean(data.security && data.security.totpEnabled),
+    passkey: Boolean(data.security && data.security.passkeyCount)
+  };
+  renderSecurity(data);
+}
+
+function renderSecurity(data) {
+  const sec = data.security || {};
+  const totals = [];
+  if (sec.totpEnabled) totals.push("TOTP");
+  if (sec.passkeyCount) totals.push("Passkey × " + sec.passkeyCount);
+  $("secSummary").textContent = totals.length ? "已启用 " + totals.join(" + ") : "未启用两步验证";
+  $("secSummary").className = "pill " + (totals.length ? "pill-green" : "pill-amber");
+
+  $("totpState").textContent = sec.totpEnabled
+    ? "已启用" + (sec.totpEnabledAt ? " · " + sec.totpEnabledAt.slice(0, 10) : "") +
+      " · 恢复码剩余 " + sec.recoveryCodesRemaining + " 个"
+    : "未启用。启用后密码 + 动态验证码双因子登录。";
+  $("btnTotpStart").classList.toggle("hidden", Boolean(sec.totpEnabled));
+  $("btnTotpDisable").classList.toggle("hidden", !sec.totpEnabled);
+  $("btnTotpRegen").classList.toggle("hidden", !sec.totpEnabled);
+
+  $("passkeyState").textContent = sec.passkeyCount
+    ? "已绑定 " + sec.passkeyCount + " 个 Passkey，可无密码登录"
+    : "未绑定。绑定后可用指纹 / 面部 / 安全密钥直接登录。";
+  $("passkeyOrigin").textContent = sec.webauthnBound ? sec.webauthnBound.origin : data.currentOrigin || "—";
+  $("btnPasskeyReset").classList.toggle("hidden", !sec.passkeyCount);
+
+  const list = sec.passkeys || [];
+  $("passkeyList").innerHTML = list.length
+    ? list
+        .map(function (p) {
+          return (
+            '<div class="event-row" style="align-items:center;justify-content:space-between;">' +
+            "<div><b>" + esc(p.name) + "</b>" +
+            '<span class="small muted" style="margin-left:8px;">绑定于 ' + esc((p.createdAt || "").slice(0, 10)) +
+            (p.lastUsedAt ? " · 最近使用 " + esc(p.lastUsedAt.slice(0, 10)) : " · 尚未使用") +
+            (p.backupEligible ? " · 可同步" : "") + "</span></div>" +
+            '<button class="btn btn-sm btn-danger" onclick="removePasskey(\'' + esc(p.id) + "')\">删除</button>" +
+            "</div>"
+          );
+        })
+        .join("")
+    : '<div class="small muted">还没有绑定任何 Passkey。</div>';
+}
+
+function showRecoveryCodes(codes) {
+  const box = $("recoveryBox");
+  box.innerHTML =
+    '<div class="recovery-panel">' +
+    '<div style="font-weight:700;margin-bottom:6px;">一次性恢复码（仅显示这一次）</div>' +
+    '<div class="small">手机丢失时用它 + 密码登录。每枚只能用一次，请立即剥存到密码管理器或打印保存。</div>' +
+    '<div class="code-grid">' +
+    codes.map(function (c) { return "<code>" + esc(c) + "</code>"; }).join("") +
+    "</div>" +
+    '<div style="display:flex;gap:8px;">' +
+    '<button class="btn btn-sm" id="btnCopyRecovery">复制全部</button>' +
+    '<button class="btn btn-sm btn-primary" id="btnHideRecovery">我已保存</button>' +
+    "</div></div>";
+  box.classList.remove("hidden");
+  $("btnCopyRecovery").onclick = function () {
+    const text = codes.join("\n");
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(function () { toast("已复制到剪贴板"); });
+    } else {
+      window.prompt("手动复制恢复码", text);
+    }
+  };
+  $("btnHideRecovery").onclick = function () {
+    codes.length = 0;
+    box.innerHTML = "";
+    box.classList.add("hidden");
+  };
+}
+
+function hideSecConfirm() {
+  $("secConfirm").classList.add("hidden");
+  $("secPassword").value = "";
+  $("secCode").value = "";
+  state.secAction = null;
+}
+
+function askSecConfirm(action, hint, needCode) {
+  state.secAction = typeof action === "string" ? { type: action } : action;
+  $("secConfirmHint").textContent = hint;
+  $("secCode").classList.toggle("hidden", !needCode);
+  $("secPassword").value = "";
+  $("secCode").value = "";
+  $("secConfirm").classList.remove("hidden");
+  $("secPassword").focus();
+}
+
+$("btnTotpStart").onclick = async function () {
+  $("btnTotpStart").disabled = true;
+  try {
+    const data = await api("/api/security/totp/setup", { method: "POST" });
+    $("totpQr").innerHTML = data.qr;
+    $("totpSecret").textContent = data.secretGrouped;
+    $("totpEnableCode").value = "";
+    $("totpSetupErr").textContent = "";
+    $("totpSetup").classList.remove("hidden");
+    $("btnTotpStart").classList.add("hidden");
+    $("totpEnableCode").focus();
+  } catch (err) {
+    toast(err.message, "err");
+  } finally {
+    $("btnTotpStart").disabled = false;
+  }
+};
+
+$("btnTotpSetupCancel").onclick = function () {
+  $("totpSetup").classList.add("hidden");
+  $("totpQr").innerHTML = "";
+  $("btnTotpStart").classList.remove("hidden");
+};
+
+$("btnTotpEnable").onclick = async function () {
+  const code = $("totpEnableCode").value.trim();
+  if (!/^\d{6}$/.test(code)) {
+    $("totpSetupErr").textContent = "请输入 6 位数字验证码";
+    return;
+  }
+  $("btnTotpEnable").disabled = true;
+  try {
+    const data = await api("/api/security/totp/enable", { method: "POST", body: JSON.stringify({ code: code }) });
+    $("totpSetup").classList.add("hidden");
+    $("totpQr").innerHTML = "";
+    toast("两步验证已启用");
+    showRecoveryCodes(data.recoveryCodes || []);
+    await loadSecurity();
+  } catch (err) {
+    $("totpSetupErr").textContent = err.message;
+  } finally {
+    $("btnTotpEnable").disabled = false;
+  }
+};
+
+$("btnTotpDisable").onclick = function () {
+  askSecConfirm("totp-disable", "关闭后登录只剩密码。请输入当前密码与动态验证码。", true);
+};
+
+$("btnTotpRegen").onclick = function () {
+  askSecConfirm("totp-regen", "旧恢复码会全部作废。请输入当前密码与动态验证码。", true);
+};
+
+$("btnPasskeyReset").onclick = function () {
+  askSecConfirm("passkey-reset", "将删除全部 Passkey 与域名绑定（改域名后需要重建）。请输入当前密码。", false);
+};
+
+$("btnSecCancel").onclick = hideSecConfirm;
+
+$("btnSecConfirm").onclick = async function () {
+  const action = state.secAction;
+  if (!action) return;
+  const password = $("secPassword").value;
+
+  // Adding a passkey starts a WebAuthn ceremony, so hand off to its own flow.
+  if (action.type === "passkey-add") {
+    if (!password) {
+      toast("请输入当前密码", "err");
+      return;
+    }
+    hideSecConfirm();
+    await startPasskeyRegistration(password);
+    return;
+  }
+
+  const payload = { password: password };
+  if (action.type === "totp-disable" || action.type === "totp-regen") {
+    payload.code = $("secCode").value.trim();
+  }
+  if (action.type === "passkey-remove") payload.id = action.id;
+
+  const endpoints = {
+    "totp-disable": "/api/security/totp/disable",
+    "totp-regen": "/api/security/recovery/regenerate",
+    "passkey-remove": "/api/security/passkey/remove",
+    "passkey-reset": "/api/security/passkey/reset"
+  };
+  $("btnSecConfirm").disabled = true;
+  try {
+    const data = await api(endpoints[action.type], { method: "POST", body: JSON.stringify(payload) });
+    hideSecConfirm();
+    if (action.type === "totp-regen") {
+      toast("新的恢复码已生成");
+      showRecoveryCodes(data.recoveryCodes || []);
+    } else if (action.type === "totp-disable") {
+      toast("两步验证已关闭");
+      $("recoveryBox").classList.add("hidden");
+    } else {
+      toast("已更新 Passkey");
+    }
+    await loadSecurity();
+  } catch (err) {
+    toast(err.message, "err");
+  } finally {
+    $("btnSecConfirm").disabled = false;
+  }
+};
+
+$("btnPasskeyAdd").onclick = function () {
+  if (!passkeySupported()) {
+    toast("当前浏览器不支持 Passkey", "err");
+    return;
+  }
+  askSecConfirm("passkey-add", "添加 Passkey 需要先确认当前密码。", false);
+};
+
+async function startPasskeyRegistration(password) {
+  $("btnPasskeyAdd").disabled = true;
+  try {
+    const res = await api("/api/security/passkey/options", { method: "POST" });
+    const publicKey = { ...res.options.publicKey };
+    publicKey.challenge = b64uToBuf(publicKey.challenge);
+    publicKey.user = { ...publicKey.user, id: b64uToBuf(publicKey.user.id) };
+    publicKey.excludeCredentials = (publicKey.excludeCredentials || []).map(function (c) {
+      return { ...c, id: b64uToBuf(c.id) };
+    });
+    const credential = await navigator.credentials.create({ publicKey });
+    await api("/api/security/passkey", {
+      method: "POST",
+      body: JSON.stringify({
+        name: $("passkeyName").value.trim(),
+        password: password,
+        challengeState: res.challengeState,
+        credential: serializeCredential(credential)
+      })
+    });
+    $("passkeyName").value = "";
+    toast("Passkey 已绑定");
+    await loadSecurity();
+  } catch (err) {
+    if (err && err.name === "NotAllowedError") {
+      toast("已取消或超时", "err");
+    } else if (err && err.name === "InvalidStateError") {
+      toast("该设备已绑定过了", "err");
+    } else {
+      toast(err.message || "Passkey 绑定失败", "err");
+    }
+  } finally {
+    $("btnPasskeyAdd").disabled = false;
+  }
+};
+
+window.removePasskey = function (id) {
+  askSecConfirm({ type: "passkey-remove", id: id }, "删除该 Passkey 需要确认当前密码。", false);
+};
+
 // Bootstrap
 (async () => {
   try {
     const status = await api("/api/auth/status");
+    state.mfaAvailable = {
+      totp: Boolean(status.mfa && status.mfa.totp),
+      passkey: Boolean(status.mfa && status.mfa.passkey)
+    };
     if (!status.authenticated) {
       showAuth(status.initialized);
     } else {
       $("appView").classList.remove("hidden");
       await loadOverview();
+      loadSecurity().catch(function () {});
     }
   } catch (err) {
     showAuth(true);
