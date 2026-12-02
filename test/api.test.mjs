@@ -417,6 +417,7 @@ test("passkey registration and passwordless login work end to end", async () => 
     body: {
       name: "测试设备",
       password: "sup3r-secret-pass",
+      challengeState: options.data.challengeState,
       credential: {
         id: b64uEncode(auth.credentialId),
         clientDataJSON,
@@ -436,6 +437,7 @@ test("passkey registration and passwordless login work end to end", async () => 
     body: {
       name: "dup",
       password: "sup3r-secret-pass",
+      challengeState: options.data.challengeState,
       credential: { id: b64uEncode(auth.credentialId), clientDataJSON, attestationObject: b64uEncode(attestationObject) }
     }
   });
@@ -466,6 +468,7 @@ test("passkey registration and passwordless login work end to end", async () => 
   const verified = await call(env, "/api/auth/passkey/verify", {
     method: "POST",
     body: {
+      challengeState: loginOptions.data.challengeState,
       credential: {
         id: b64uEncode(auth.credentialId),
         clientDataJSON: cd,
@@ -484,6 +487,7 @@ test("passkey registration and passwordless login work end to end", async () => 
   const replayAssertion = await call(env, "/api/auth/passkey/verify", {
     method: "POST",
     body: {
+      challengeState: loginOptions.data.challengeState,
       credential: {
         id: b64uEncode(auth.credentialId),
         clientDataJSON: cd,
@@ -493,6 +497,83 @@ test("passkey registration and passwordless login work end to end", async () => 
     }
   });
   assert.equal(replayAssertion.status, 401);
+});
+
+test("the WebAuthn challenge is raw base64url, bound to a signed state", async () => {
+  const env = makeEnv();
+  const cookie = await setupAdmin(env);
+
+  const options = await call(env, "/api/security/passkey/options", { method: "POST", cookie });
+  const challenge = options.data.challenge;
+
+  // Must be decodable by the browser's atob path and carry real entropy.
+  assert.equal(typeof challenge, "string");
+  assert.ok(!challenge.includes("."), "challenge must not embed the signed state");
+  assert.match(challenge, /^[A-Za-z0-9_-]+$/);
+  assert.equal(b64uDecode(challenge).length, 32);
+  // canonical encoding => the browser's re-encode in clientDataJSON is byte-identical
+  assert.equal(b64uEncode(b64uDecode(challenge)), challenge);
+  assert.notEqual(options.data.challengeState, challenge);
+
+  const auth = await fakeAuthenticator("panel.example.workers.dev");
+  const authData = CBOR.cat(
+    auth.rpIdHash,
+    Uint8Array.from([0x45]),
+    Uint8Array.from([0, 0, 0, 0]),
+    new Uint8Array(16),
+    Uint8Array.from([0, auth.credentialId.length]),
+    auth.credentialId,
+    auth.cose
+  );
+  const attestationObject = b64uEncode(
+    CBOR.cat(
+      Uint8Array.from([0xa3]),
+      CBOR.text("fmt"),
+      CBOR.text("none"),
+      CBOR.text("attStmt"),
+      Uint8Array.from([0xa0]),
+      CBOR.text("authData"),
+      CBOR.bytes(authData)
+    )
+  );
+
+  const withoutState = await call(env, "/api/security/passkey", {
+    method: "POST",
+    cookie,
+    body: {
+      password: "sup3r-secret-pass",
+      name: "x",
+      credential: {
+        id: b64uEncode(auth.credentialId),
+        clientDataJSON: jsonB64u({ type: "webauthn.create", challenge, origin: BASE }),
+        attestationObject
+      }
+    }
+  });
+  assert.equal(withoutState.status, 400);
+  assert.match(withoutState.data.error, /challenge/);
+
+  // A signed state for a different challenge must not be reusable either.
+  const other = await call(env, "/api/security/passkey/options", { method: "POST", cookie });
+  const mismatched = await call(env, "/api/security/passkey", {
+    method: "POST",
+    cookie,
+    body: {
+      password: "sup3r-secret-pass",
+      name: "x",
+      challengeState: other.data.challengeState,
+      credential: {
+        id: b64uEncode(auth.credentialId),
+        clientDataJSON: jsonB64u({ type: "webauthn.create", challenge, origin: BASE }),
+        attestationObject
+      }
+    }
+  });
+  assert.equal(mismatched.status, 400);
+  assert.match(mismatched.data.error, /challenge/);
+
+  const security = await call(env, "/api/security", { cookie });
+  assert.equal(security.data.security.passkeyCount, 0);
 });
 
 test("a stolen session cannot bind an attacker passkey without the password", async () => {
@@ -577,6 +658,7 @@ test("passkey removal keeps the account from losing every second factor", async 
     body: {
       name: "only-one",
       password: "sup3r-secret-pass",
+      challengeState: options.data.challengeState,
       credential: {
         id: b64uEncode(auth.credentialId),
         clientDataJSON: jsonB64u({
@@ -646,6 +728,7 @@ test("passkey endpoints refuse cross-origin/rp mismatches", async () => {
     body: {
       name: "x",
       password: "sup3r-secret-pass",
+      challengeState: options.data.challengeState,
       credential: {
         id: b64uEncode(auth.credentialId),
         clientDataJSON: jsonB64u({

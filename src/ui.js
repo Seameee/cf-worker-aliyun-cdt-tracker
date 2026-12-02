@@ -184,6 +184,8 @@ body {
   border-radius: 10px;
   font-size: 13px;
   font-weight: 500;
+  white-space: nowrap;
+  flex: 0 0 auto;
   cursor: pointer;
   transition: all 0.15s;
 }
@@ -500,11 +502,11 @@ body {
       </div>
     </div>
     <form id="authForm">
-      <div class="field">
+      <div class="field" id="authUserWrap">
         <label>管理员用户名</label>
         <input class="input" id="authUser" autocomplete="username" required placeholder="例如 admin" />
       </div>
-      <div class="field">
+      <div class="field" id="authPassWrap">
         <label>密码</label>
         <input class="input" id="authPass" type="password" autocomplete="current-password" required placeholder="至少 6 位" />
       </div>
@@ -514,18 +516,44 @@ body {
       </div>
       <div class="field hidden" id="authTotpWrap">
         <label>动态验证码</label>
-        <input class="input" id="authTotp" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="6 位数字" />
+        <input
+          class="input"
+          id="authTotp"
+          inputmode="numeric"
+          autocomplete="one-time-code"
+          maxlength="6"
+          placeholder="6 位数字"
+          data-1p-ignore
+          data-bwignore
+          data-lpignore="true"
+          data-protonpass-ignore="true"
+          data-dashlane-ignore="true"
+          data-form-type="other"
+        />
         <div class="small muted" style="margin-top:6px;">
           验证器 App 中的 6 位码 ·
-          <button type="button" class="link-btn" id="authUseRecovery">使用恢复码</button>
+          <button type="button" class="link-btn" id="authUseRecovery">使用恢复码</button> ·
+          <button type="button" class="link-btn" id="authBackToPassword">重新输入密码</button>
         </div>
       </div>
       <div class="field hidden" id="authRecoveryWrap">
         <label>一次性恢复码</label>
-        <input class="input" id="authRecovery" autocomplete="one-time-code" placeholder="XXXX-XXXX-XXXX-XXXX" />
+        <input
+          class="input"
+          id="authRecovery"
+          autocomplete="one-time-code"
+          placeholder="XXXX-XXXX-XXXX-XXXX"
+          data-1p-ignore
+          data-bwignore
+          data-lpignore="true"
+          data-protonpass-ignore="true"
+          data-dashlane-ignore="true"
+          data-form-type="other"
+        />
         <div class="small muted" style="margin-top:6px;">
           每枚恢复码只能使用一次 ·
-          <button type="button" class="link-btn" id="authUseTotp">改用动态验证码</button>
+          <button type="button" class="link-btn" id="authUseTotp">改用动态验证码</button> ·
+          <button type="button" class="link-btn" id="authBackToPassword2">重新输入密码</button>
         </div>
       </div>
       <div id="authErr" class="small" style="color:var(--red);margin-bottom:10px;"></div>
@@ -679,9 +707,19 @@ body {
                 用验证器 App（Google Authenticator / 1Password / Aegis 等）扫码；若无法扫码，手动输入密钥：
                 <code id="totpSecret" style="font-family:var(--mono);"></code>
               </div>
-              <div style="display:flex;gap:8px;max-width:340px;">
-                <input class="input" id="totpEnableCode" inputmode="numeric" maxlength="6" placeholder="输入 6 位验证码" />
-                <button class="btn btn-primary" id="btnTotpEnable">确认启用</button>
+              <div style="display:flex;gap:8px;align-items:center;max-width:440px;">
+                <input
+                  class="input"
+                  id="totpEnableCode"
+                  inputmode="numeric"
+                  maxlength="6"
+                  placeholder="输入 6 位验证码"
+                  style="flex:1;min-width:0;"
+                  data-1p-ignore
+                  data-bwignore
+                  data-lpignore="true"
+                />
+                <button class="btn btn-primary" id="btnTotpEnable">启用</button>
                 <button class="btn" id="btnTotpSetupCancel">取消</button>
               </div>
               <div class="small" id="totpSetupErr" style="color:var(--red);margin-top:6px;"></div>
@@ -958,6 +996,8 @@ function showAuth(initialized) {
   $("authErr").textContent = "";
   $("authTotpWrap").classList.add("hidden");
   $("authRecoveryWrap").classList.add("hidden");
+  $("authUserWrap").classList.remove("hidden");
+  $("authPassWrap").classList.remove("hidden");
   $("authTotp").value = "";
   $("authRecovery").value = "";
   $("authPass").required = true;
@@ -1011,6 +1051,24 @@ $("authUseTotp").onclick = () => {
   $("authTotp").focus();
 };
 
+function backToPassword() {
+  state.mfa = { stage: "password", pending: "" };
+  $("authTotpWrap").classList.add("hidden");
+  $("authRecoveryWrap").classList.add("hidden");
+  $("authUserWrap").classList.remove("hidden");
+  $("authPassWrap").classList.remove("hidden");
+  $("authTotp").value = "";
+  $("authRecovery").value = "";
+  $("authUser").required = true;
+  $("authPass").required = true;
+  $("authSub").textContent = "登录管理面板";
+  $("authBtn").textContent = "登录";
+  $("authPass").focus();
+}
+
+$("authBackToPassword").onclick = backToPassword;
+$("authBackToPassword2").onclick = backToPassword;
+
 $("authForm").onsubmit = async (e) => {
   e.preventDefault();
   $("authErr").textContent = "";
@@ -1039,6 +1097,12 @@ $("authForm").onsubmit = async (e) => {
       });
       if (res.mfa === "totp") {
         state.mfa = { stage: "totp", pending: res.pending };
+        // At the second-factor step the password fields are irrelevant: hiding them
+        // keeps third-party password managers from attaching their inline icon to a
+        // field that has moved, which used to leave it floating outside the card.
+        $("authUserWrap").classList.add("hidden");
+        $("authPassWrap").classList.add("hidden");
+        $("authUser").required = false;
         $("authPass").required = false;
         $("authTotpWrap").classList.remove("hidden");
         $("authRecoveryWrap").classList.add("hidden");
@@ -1088,7 +1152,10 @@ $("btnPasskeyLogin").onclick = async () => {
     const credential = await navigator.credentials.get({ publicKey });
     await api("/api/auth/passkey/verify", {
       method: "POST",
-      body: JSON.stringify({ credential: serializeCredential(credential) })
+      body: JSON.stringify({
+        challengeState: res.challengeState,
+        credential: serializeCredential(credential)
+      })
     });
     await enterApp();
   } catch (err) {
@@ -1102,9 +1169,23 @@ $("btnPasskeyLogin").onclick = async () => {
   }
 };
 
+async function refreshAuthFlags() {
+  try {
+    const s = await api("/api/auth/status");
+    state.mfaAvailable = {
+      totp: Boolean(s.mfa && s.mfa.totp),
+      passkey: Boolean(s.mfa && s.mfa.passkey)
+    };
+    state.authInit = Boolean(s.initialized);
+  } catch {
+    // keep whatever we had; the password form still works
+  }
+}
+
 $("btnLogout").onclick = async () => {
   await api("/api/auth/logout", { method: "POST" }).catch(() => {});
-  showAuth(true);
+  await refreshAuthFlags();
+  showAuth(state.authInit);
 };
 
 // Tabs
@@ -1513,6 +1594,12 @@ $("btnClearEvents").onclick = async () => {
 async function loadSecurity() {
   const data = await api("/api/security");
   state.security = data.security;
+  // Keep the login page in sync: after enabling TOTP / binding a passkey the user
+  // may log out in this very session, and the passkey button must already be there.
+  state.mfaAvailable = {
+    totp: Boolean(data.security && data.security.totpEnabled),
+    passkey: Boolean(data.security && data.security.passkeyCount)
+  };
   renderSecurity(data);
 }
 
@@ -1611,6 +1698,7 @@ $("btnTotpStart").onclick = async function () {
     $("totpEnableCode").value = "";
     $("totpSetupErr").textContent = "";
     $("totpSetup").classList.remove("hidden");
+    $("btnTotpStart").classList.add("hidden");
     $("totpEnableCode").focus();
   } catch (err) {
     toast(err.message, "err");
@@ -1622,6 +1710,7 @@ $("btnTotpStart").onclick = async function () {
 $("btnTotpSetupCancel").onclick = function () {
   $("totpSetup").classList.add("hidden");
   $("totpQr").innerHTML = "";
+  $("btnTotpStart").classList.remove("hidden");
 };
 
 $("btnTotpEnable").onclick = async function () {
@@ -1732,6 +1821,7 @@ async function startPasskeyRegistration(password) {
       body: JSON.stringify({
         name: $("passkeyName").value.trim(),
         password: password,
+        challengeState: res.challengeState,
         credential: serializeCredential(credential)
       })
     });

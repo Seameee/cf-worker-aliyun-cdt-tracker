@@ -126,12 +126,16 @@ async function issueSession(env, auth, request, extra = {}) {
   );
 }
 
+// A WebAuthn challenge must be raw bytes the browser can decode (base64url), so the
+// signed proof travels separately instead of being embedded in the challenge string.
 async function issueChallenge(env, type) {
-  return issueSignedPayload(
+  const challenge = randomChallenge(32);
+  const state = await issueSignedPayload(
     env,
-    { k: "chal", t: type, n: randomChallenge(16) },
+    { k: "chal", t: type, n: challenge },
     CHALLENGE_TTL_SECONDS
   );
+  return { challenge, state };
 }
 
 // WebAuthn challenges are stateless (HMAC signed). A used nonce is remembered for a
@@ -155,9 +159,10 @@ async function markChallengeUsed(env, challengePayload) {
   await env.STATE.put(USED_CHALLENGES_KEY, list.join(","));
 }
 
-async function consumeChallenge(env, token, expectedType) {
-  const payload = await verifySignedPayload(env, token);
+async function consumeChallenge(env, stateToken, expectedChallenge, expectedType) {
+  const payload = await verifySignedPayload(env, stateToken);
   if (!payload || payload.k !== "chal" || payload.t !== expectedType || !payload.n) return null;
+  if (payload.n !== String(expectedChallenge || "")) return null;
   if (await challengeAlreadyUsed(env, payload)) return null;
   return payload;
 }
@@ -363,10 +368,11 @@ export default {
         if (!passkeys.length) {
           return json({ ok: false, error: "尚未绑定任何 Passkey" }, { status: 400 });
         }
-        const challenge = await issueChallenge(env, "auth");
+        const { challenge, state } = await issueChallenge(env, "auth");
         return json({
           ok: true,
           challenge,
+          challengeState: state,
           options: {
             publicKey: {
               challenge,
@@ -397,7 +403,12 @@ export default {
         } catch (err) {
           return json({ ok: false, error: err.message }, { status: 400 });
         }
-        const challengePayload = await consumeChallenge(env, String(clientData.challenge || ""), "auth");
+        const challengePayload = await consumeChallenge(
+          env,
+          String(body.challengeState || ""),
+          String(clientData.challenge || ""),
+          "auth"
+        );
         if (!challengePayload) {
           return json({ ok: false, error: "challenge 无效或已过期，请重新尝试" }, { status: 401 });
         }
@@ -653,13 +664,14 @@ export default {
             { status: 400 }
           );
         }
-        const challenge = await issueChallenge(env, "reg");
+        const { challenge, state } = await issueChallenge(env, "reg");
         const userId = new Uint8Array(
           await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`cdt:${current.username}`))
         ).slice(0, 16);
         return json({
           ok: true,
           challenge,
+          challengeState: state,
           options: {
             publicKey: {
               challenge,
@@ -707,7 +719,12 @@ export default {
         } catch (err) {
           return json({ ok: false, error: err.message }, { status: 400 });
         }
-        const challengePayload = await consumeChallenge(env, String(clientData.challenge || ""), "reg");
+        const challengePayload = await consumeChallenge(
+          env,
+          String(body.challengeState || ""),
+          String(clientData.challenge || ""),
+          "reg"
+        );
         if (!challengePayload) {
           return json({ ok: false, error: "challenge 无效或已过期，请重新尝试" }, { status: 400 });
         }
