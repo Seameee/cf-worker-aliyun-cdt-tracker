@@ -22,6 +22,7 @@ import {
   findPasskey,
   getSettings,
   saveSettings,
+  poolOf,
   listInstancesRaw,
   listInstancesDecrypted,
   sanitizeInstanceForClient,
@@ -462,6 +463,166 @@ export default {
           { ok: true },
           { headers: { "set-cookie": buildSessionCookie("", { secure: isHttps(request), maxAge: 0 }) } }
         );
+      }
+
+      // --- Read-only Egern Widget API ---
+      // This dedicated token can read the compact widget payload only. It is
+      // separate from API_TOKEN, which authenticates the full admin API.
+      if (path === "/api/widget") {
+        if (method !== "GET") {
+          return json({ ok: false, error: "Method not allowed" }, { status: 405, headers: { allow: "GET" } });
+        }
+
+        const expectedToken = String(env.WIDGET_API_TOKEN || "");
+        if (!expectedToken) {
+          return json({ ok: false, error: "Widget API is not configured" }, { status: 503 });
+        }
+        const authHeader = request.headers.get("authorization") || "";
+        const suppliedToken = authHeader.startsWith("Bearer ") ? authHeader.slice(7) : "";
+        if (!suppliedToken || !timingSafeStringEqual(suppliedToken, expectedToken)) {
+          return json({ ok: false, error: "Unauthorized" }, { status: 401 });
+        }
+
+        const [settings, rawInstances, states] = await Promise.all([
+          getSettings(env),
+          listInstancesRaw(env),
+          getStates(env)
+        ]);
+        const timeParts = getLocalTimeParts(settings.timezone);
+        const items = [];
+        const trafficScopes = [];
+        const trafficScopeIndexes = new Map();
+        let runningCount = 0;
+        let stoppedCount = 0;
+        let totalEstimatedUsd = 0;
+        let totalActualUsd = 0;
+        let totalSavedUsd = 0;
+        let totalFull24hUsd = 0;
+
+        for (const inst of rawInstances) {
+          const state = states[inst.id] && typeof states[inst.id] === "object" ? states[inst.id] : {};
+          const cost = estimateInstanceCost(inst, state, settings, timeParts);
+          if (state.status === "Running" || state.status === "Starting") runningCount += 1;
+          else if (state.status === "Stopped" || state.status === "Stopping") stoppedCount += 1;
+          totalEstimatedUsd += cost.estimatedMonthlyUsd;
+          totalActualUsd += cost.actualUsd;
+          totalSavedUsd += cost.savedMonthlyUsd;
+          totalFull24hUsd += cost.full24hMonthlyUsd;
+
+          const pool = state.trafficPool === "china" || state.trafficPool === "international"
+            ? state.trafficPool
+            : poolOf(inst.regionId);
+          const scopeKey = `${String(inst.accessKeyId || "")}\u0000${pool}`;
+          let scopeIndex = trafficScopeIndexes.get(scopeKey);
+          const traffic = state.trafficGB;
+          let trafficValue = traffic !== null && traffic !== undefined && Number.isFinite(Number(traffic))
+            ? Number(traffic)
+            : null;
+          const quota = inst.quotaGB;
+          const quotaValue = quota !== null && quota !== undefined && Number.isFinite(Number(quota))
+            ? Number(quota)
+            : null;
+          const threshold = inst.thresholdGB;
+          const thresholdValue = threshold !== null && threshold !== undefined && Number.isFinite(Number(threshold))
+            ? Number(threshold)
+            : null;
+          const observedAt = typeof state.trafficUpdatedAt === "string" && Number.isFinite(Date.parse(state.trafficUpdatedAt))
+            ? state.trafficUpdatedAt
+            : null;
+          if (observedAt === null) trafficValue = null;
+
+          if (scopeIndex === undefined) {
+            scopeIndex = trafficScopes.length;
+            trafficScopeIndexes.set(scopeKey, scopeIndex);
+            trafficScopes.push({
+              id: `traffic-${scopeIndex + 1}`,
+              pool,
+              label: pool === "china" ? "国内 CDT 流量池" : "海外 CDT 流量池",
+              trafficGB: trafficValue,
+              quotaGB: quotaValue,
+              thresholdGB: thresholdValue,
+              quotaConflict: false,
+              thresholdConflict: false,
+              instanceCount: 0,
+              trafficUpdatedAt: observedAt,
+              hasError: Boolean(state.lastError || state.trafficError)
+            });
+          }
+
+          const trafficScope = trafficScopes[scopeIndex];
+          trafficScope.instanceCount += 1;
+          if (trafficScope.quotaGB !== quotaValue) {
+            trafficScope.quotaGB = null;
+            trafficScope.quotaConflict = true;
+          }
+          if (trafficScope.thresholdGB !== thresholdValue) {
+            trafficScope.thresholdGB = null;
+            trafficScope.thresholdConflict = true;
+          }
+          const currentTime = trafficScope.trafficUpdatedAt ? Date.parse(trafficScope.trafficUpdatedAt) : -1;
+          const candidateTime = observedAt ? Date.parse(observedAt) : -1;
+          if (trafficValue !== null && (trafficScope.trafficGB === null || candidateTime > currentTime)) {
+            trafficScope.trafficGB = trafficValue;
+            trafficScope.trafficUpdatedAt = observedAt;
+            trafficScope.hasError = Boolean(state.lastError || state.trafficError);
+          }
+          trafficScope.hasError = trafficScope.hasError || Boolean(state.lastError || state.trafficError);
+
+          items.push({
+            id: String(inst.id || ""),
+            instanceId: String(inst.instanceId || ""),
+            name: String(inst.name || inst.regionId || "ECS"),
+            regionId: String(inst.regionId || ""),
+            enabled: inst.enabled !== false,
+            trafficScopeId: trafficScope.id,
+            trafficPool: pool,
+            quotaGB: quotaValue,
+            thresholdGB: thresholdValue,
+            state: {
+              status: ["Running", "Stopped", "Starting", "Stopping", "Pending"].includes(state.status) ? state.status : "Unknown",
+              trafficGB: trafficValue,
+              trafficUpdatedAt: observedAt,
+              checkedAt: typeof state.lastCheckedAt === "string" ? state.lastCheckedAt : null,
+              hasError: Boolean(state.lastError || state.trafficError || state.billingError)
+            },
+            cost: {
+              actualUsd: cost.actualUsd,
+              estimatedMonthlyUsd: cost.estimatedMonthlyUsd,
+              budgetUsd: cost.budgetUsd,
+              budgetRatio: cost.budgetRatio,
+              savedPercent: cost.savedPercent,
+              hasBssBill: cost.hasBssBill,
+              currency: cost.currency,
+              rateSource: cost.rateSource
+            }
+          });
+        }
+
+        const monthlyBudgetUsd = Number(settings.monthlyBudgetUsd || 0.5);
+        const budgetRatio = monthlyBudgetUsd > 0 ? totalEstimatedUsd / monthlyBudgetUsd : 0;
+        return json({
+          ok: true,
+          now: {
+            iso: new Date().toISOString(),
+            period: timeParts.period,
+            hhmm: timeParts.hhmm,
+            timezone: settings.timezone
+          },
+          summary: {
+            totalInstances: items.length,
+            runningCount,
+            stoppedCount,
+            totalActualUsd: Number(totalActualUsd.toFixed(4)),
+            totalEstimatedUsd: Number(totalEstimatedUsd.toFixed(4)),
+            totalSavedUsd: Number(totalSavedUsd.toFixed(4)),
+            savedPercent: totalFull24hUsd > 0 ? Number(((totalSavedUsd / totalFull24hUsd) * 100).toFixed(1)) : 0,
+            monthlyBudgetUsd,
+            budgetRatio: Number(budgetRatio.toFixed(3)),
+            remainingBudgetUsd: Number(Math.max(0, monthlyBudgetUsd - totalEstimatedUsd).toFixed(4))
+          },
+          instances: items,
+          trafficScopes
+        });
       }
 
       // --- Authenticated Endpoints ---

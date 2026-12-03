@@ -65,3 +65,11 @@ wrangler deploy
 - `AliyunCDTReadOnlyAccess`：读取当月 CDT 公网流量明细
 - `AliyunBSSReadOnlyAccess`：读取本月实时账单与账户余额（可选，不给则自动按配置单价估算）
 
+---
+
+## Egern 小组件
+
+`egern/` 提供 iOS 桌面与锁屏小组件，按 AccessKey 和 CDT 流量池展示流量，另列 ECS 状态与月费预估。组件只读取专用的 `GET /api/widget` 接口，不使用有管理权限的 `API_TOKEN`。
+
+部署 Worker 后，可用 `npx wrangler secret put WIDGET_API_TOKEN` 设置独立只读凭据，再将相同值填入 Egern 模块。安装说明、数据口径和界面尺寸见 [`egern/README.md`](egern/README.md)。
+

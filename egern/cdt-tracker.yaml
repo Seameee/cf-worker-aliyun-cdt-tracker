@@ -1,0 +1,29 @@
+name: "Aliyun CDT Tracker"
+description: "在 Egern 桌面与锁屏查看阿里云 CDT 用量、ECS 状态和月费预估"
+author: "Seameee"
+homepage: "https://github.com/Seameee/cf-worker-aliyun-cdt-tracker"
+manual: "https://github.com/Seameee/cf-worker-aliyun-cdt-tracker/tree/feature/egern-cdt-widget/egern"
+icon: "chart.bar.xaxis"
+
+env_schema:
+  CDT_TRACKER_BASE_URL:
+    name: "Worker 地址"
+    description: "仅填写 HTTPS 域名，例如 https://your-tracker.workers.dev；不要带路径。"
+  CDT_TRACKER_READ_TOKEN:
+    name: "组件只读 Token"
+    description: "与 Worker 的 WIDGET_API_TOKEN 相同；不要复用管理 API_TOKEN。"
+  CDT_TRACKER_INSTANCE_ID:
+    name: "固定显示的实例（可选）"
+    description: "填写 ECS 实例 ID、实例名称或面板内部 ID；留空时自动选择第一个启用实例。"
+
+scriptings:
+  - generic:
+      name: "cdt-tracker-widget"
+      script_url: "https://raw.githubusercontent.com/Seameee/\
+        cf-worker-aliyun-cdt-tracker/feature/egern-cdt-widget/egern/cdt-tracker.js"
+      timeout: 20
+      update_interval: 86400
+
+widgets:
+  - name: "Aliyun CDT Tracker"
+    script_name: "cdt-tracker-widget"
