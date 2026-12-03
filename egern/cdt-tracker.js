@@ -268,30 +268,56 @@ function errorWidget(title, message, detail, baseUrl, now, family) {
 
 /* -------------------------------- shared -------------------------------- */
 
-function heroBlock(instance) {
+function statusLineFor(instance) {
+  const s = instanceState(instance);
+  if (s.usedPercent === null) return `${poolName(s.pool)} · ${s.label}`;
+  return `${poolName(s.pool)} · 已用 ${amount(s.usedPercent, 0)}%`;
+}
+
+/** Traffic card: name, big reading, pool + percentage. Height is explicit. */
+function heroCard(instance, height) {
   const s = instanceState(instance);
   const quotaLabel = s.quota === null ? "未设上限" : `${amount(s.quota, 0)} GB`;
   const hero = s.traffic === null ? "—" : amount(s.traffic, 1);
   return column([
     text(instance?.name || "ECS 实例", 11, "medium", PALETTE.secondary),
     row([
-      text(hero, 26, "bold", PALETTE.primary, { minScale: 0.6 }),
+      text(hero, 25, "bold", PALETTE.primary, { minScale: 0.6 }),
       text(`/ ${quotaLabel}`, 10, "medium", PALETTE.secondary),
-    ], 4, { height: 27, alignItems: "end" }),
+    ], 4, { height: 26, alignItems: "end" }),
+    text(statusLineFor(instance), 10, "semibold", s.tint),
   ], 3, {
-    padding: [7, 10, 7, 10],
+    flex: 1,
+    height,
+    padding: [0, 10, 0, 10],
     backgroundColor: PALETTE.surface,
     borderRadius: 14,
   });
 }
 
-function metricCard(label, value, color, width) {
+/** Cost card, sized by the caller so it matches the traffic card exactly. */
+function estimateCard(instance, summary, height) {
+  return column([
+    text("本月预估", 10, "medium", PALETTE.secondary),
+    text(money(instance?.cost?.estimatedMonthlyUsd), 17, "semibold", PALETTE.gold, { minScale: 0.6 }),
+    text(`账户 ${money(summary.totalEstimatedUsd)}`, 9, "medium", PALETTE.secondary),
+  ], 2, {
+    flex: 1,
+    height,
+    padding: [0, 10, 0, 10],
+    backgroundColor: PALETTE.surface,
+    borderRadius: 14,
+  });
+}
+
+function metricCard(label, value, color) {
   return column([
     text(label, 10, "medium", PALETTE.secondary),
     text(value, 15, "semibold", color, { minScale: 0.6 }),
   ], 2, {
-    width,
-    padding: [5, 9, 5, 9],
+    flex: 1,
+    height: 40,
+    padding: [0, 9, 0, 9],
     backgroundColor: PALETTE.surface,
     borderRadius: 12,
   });
@@ -301,20 +327,19 @@ function metricCard(label, value, color, width) {
 
 function smallLayout(instance, baseUrl, now) {
   const s = instanceState(instance);
-  const statusLine = s.usedPercent === null ? s.label : `已用 ${amount(s.usedPercent, 0)}%`;
   const thresholdLine = s.threshold === null
-    ? statusLine
-    : `${statusLine} · 保护线 ${amount(s.threshold, 0)} GB`;
+    ? "保护线未设"
+    : `保护线 ${amount(s.threshold, 0)} GB`;
 
   return root([
     headerRow(s.label, s.tint),
-    row([heroBlock(instance)], 0, { height: 62 }),
+    row([heroCard(instance, 66)], 0, { height: 66 }),
     bar(s.usedPercent, s.tint, 5),
     row([
       text(thresholdLine, 9, "medium", PALETTE.secondary, { minScale: 0.6 }),
       spacer(),
-      text(money(instance?.cost?.estimatedMonthlyUsd), 11, "semibold", PALETTE.gold),
-    ], 6, { height: 15 }),
+      text(`预估 ${money(instance?.cost?.estimatedMonthlyUsd)}`, 9, "semibold", PALETTE.gold),
+    ], 6, { height: 14 }),
   ], baseUrl, now, 6);
 }
 
@@ -324,15 +349,15 @@ function mediumLayout(instance, summary, baseUrl, now) {
   const s = instanceState(instance);
   const running = `${summary.runningCount || 0}/${summary.totalInstances || 0} 运行`;
   const thresholdLine = s.threshold === null
-    ? `${poolName(s.pool)} · 保护线未设`
-    : `${poolName(s.pool)} · 保护线 ${amount(s.threshold, 0)} GB`;
+    ? "保护线未设"
+    : `保护线 ${amount(s.threshold, 0)} GB`;
 
   return root([
     headerRow(running, PALETTE.accent),
     row([
-      row([heroBlock(instance)], 0, { flex: 1 }),
-      metricCard("本月预估", money(instance?.cost?.estimatedMonthlyUsd), PALETTE.gold, 92),
-    ], 8, { height: 62 }),
+      heroCard(instance, 64),
+      estimateCard(instance, summary, 64),
+    ], 8, { height: 64 }),
     bar(s.usedPercent, s.tint, 6),
     row([
       text(thresholdLine, 9, "medium", PALETTE.secondary, { minScale: 0.6 }),
@@ -421,9 +446,9 @@ function largeLayout(instances, scopes, summary, baseUrl, now, family) {
     {
       height: 44,
       node: row([
-        metricCard("月费预估", money(summary.totalEstimatedUsd), PALETTE.gold, 0),
-        metricCard("预算余量", money(summary.remainingBudgetUsd), PALETTE.accent, 0),
-        metricCard("ECS 数量", String(summary.totalInstances || 0), PALETTE.primary, 0),
+        metricCard("月费预估", money(summary.totalEstimatedUsd), PALETTE.gold),
+        metricCard("预算余量", money(summary.remainingBudgetUsd), PALETTE.accent),
+        metricCard("ECS 数量", String(summary.totalInstances || 0), PALETTE.primary),
       ], 7, { height: 44 }),
     },
     { height: 15, node: sectionRow("CDT 流量池", "同 AK + 池合并") },
