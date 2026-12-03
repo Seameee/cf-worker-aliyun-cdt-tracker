@@ -538,6 +538,7 @@ export default {
               id: `traffic-${scopeIndex + 1}`,
               pool,
               label: pool === "china" ? "国内 CDT 流量池" : "海外 CDT 流量池",
+              credentialHint: String(inst.accessKeyId || "").slice(-4),
               trafficGB: trafficValue,
               quotaGB: quotaValue,
               thresholdGB: thresholdValue,

@@ -22,7 +22,7 @@ scriptings:
       script_url: "https://raw.githubusercontent.com/Seameee/\
         cf-worker-aliyun-cdt-tracker/feature/egern-cdt-widget/egern/cdt-tracker.js"
       timeout: 20
-      update_interval: 86400
+      update_interval: 300
 
 widgets:
   - name: "Aliyun CDT Tracker"
