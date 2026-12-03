@@ -133,17 +133,26 @@ function validIso(value) {
   return typeof value === "string" && Number.isFinite(Date.parse(value)) ? value : null;
 }
 
-function relativeDate(value, size = "caption2") {
-  const iso = validIso(value);
-  if (iso === null) return null;
-  return {
-    type: "date",
-    date: iso,
-    format: "relative",
-    font: { size },
-    textColor: PALETTE.secondary,
-    maxLines: 1,
-  };
+/**
+ * Sampling age as plain text.
+ *
+ * A `date` node with format `relative` is documented, but the Home Screen
+ * widget extension did not reserve a width for it: inside a row it collapsed
+ * against its neighbour and the flexible spacer next to it stopped expanding,
+ * so the timestamp sat right beside the threshold text. A computed string
+ * renders identically in the gallery preview and on the Home Screen, and it
+ * also avoids the second-by-second "1 分钟 42 秒" noise.
+ */
+function ageLabel(iso, now) {
+  const valid = validIso(iso);
+  if (valid === null) return "尚未采样";
+  const seconds = Math.max(0, Math.floor((now.getTime() - Date.parse(valid)) / 1000));
+  if (seconds < 60) return "刚刚";
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes} 分钟前`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours} 小时前`;
+  return `${Math.floor(hours / 24)} 天前`;
 }
 
 function instanceState(instance) {
@@ -362,14 +371,14 @@ function mediumLayout(instance, summary, baseUrl, now) {
     row([
       text(thresholdLine, 9, "medium", PALETTE.secondary, { minScale: 0.6 }),
       spacer(),
-      relativeDate(s.updatedAt, "caption2") || text("等待采样", 9, "regular", PALETTE.secondary),
+      text(ageLabel(s.updatedAt, now), 9, "medium", PALETTE.secondary),
     ], 6, { height: 14 }),
   ], baseUrl, now, 7);
 }
 
 /* -------------------------------- large -------------------------------- */
 
-function poolCard(scope) {
+function poolCard(scope, now) {
   const percent = percentage(scope.trafficGB, scope.quotaGB);
   let tint = PALETTE.accent;
   if (scope.hasError) tint = PALETTE.warning;
@@ -401,7 +410,7 @@ function poolCard(scope) {
     row([
       text(note, 9, "regular", PALETTE.secondary, { minScale: 0.6 }),
       spacer(),
-      relativeDate(scope.trafficUpdatedAt, "caption2") || text("尚未采样", 9, "regular", PALETTE.secondary),
+      text(ageLabel(scope.trafficUpdatedAt, now), 9, "regular", PALETTE.secondary),
     ], 6, { height: 12 }),
   ], 4, {
     padding: [6, 9, 6, 9],
@@ -456,7 +465,7 @@ function largeLayout(instances, scopes, summary, baseUrl, now, family) {
 
   const poolEntries = (scopes.length === 0 ? [] : scopes).slice(0, wide ? 4 : 3).map((scope) => ({
     height: 56,
-    node: row([poolCard(scope)], 0, { height: 56 }),
+    node: row([poolCard(scope, now)], 0, { height: 56 }),
   }));
   if (poolEntries.length === 0) {
     poolEntries.push({ height: 18, node: text("尚无 CDT 流量数据", 10, "medium", PALETTE.secondary) });
