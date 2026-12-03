@@ -27,7 +27,7 @@
    | --- | --- |
    | `CDT_TRACKER_BASE_URL` | Worker 的 HTTPS 域名，例如 `https://your-tracker.workers.dev`；不要带路径 |
    | `CDT_TRACKER_READ_TOKEN` | 与 Worker Secret `WIDGET_API_TOKEN` 相同的值 |
-   | `CDT_TRACKER_INSTANCE_ID` | 可选；ECS 实例 ID、实例名称或面板内部 ID。留空时选择第一个启用实例 |
+   | `CDT_TRACKER_INSTANCE_ID` | 可选；ECS 实例 ID、实例名称或面板内部 ID。留空时优先显示运行中（或启动中）的实例，没有运行中的才回退到第一个启用实例 |
 
 5. 打开 Egern **分析 → 小组件画廊**，添加 `Aliyun CDT Tracker`；桌面小组件可选小号、中号、大号，锁屏可选圆形、矩形或内联。
 

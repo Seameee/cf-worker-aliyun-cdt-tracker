@@ -541,13 +541,23 @@ function lockScreenLayout(instance, family, baseUrl, now) {
 
 /* -------------------------------- entry -------------------------------- */
 
+/**
+ * Pick the instance to feature when the widget-level selector is empty.
+ *
+ * An explicit CDT_TRACKER_INSTANCE_ID always wins. Otherwise a running (or
+ * starting) instance is preferred over list order, so the small and medium
+ * widgets follow the machine that is actually up. When nothing is running the
+ * first enabled instance is used, matching the previous behaviour.
+ */
 function selectInstance(instances, selector) {
   const key = String(selector || "").trim().toLowerCase();
   if (key !== "") {
     return instances.find((instance) => [instance.id, instance.instanceId, instance.name]
       .some((value) => String(value || "").trim().toLowerCase() === key)) || null;
   }
-  return instances.find((instance) => instance.enabled !== false) || instances[0] || null;
+  const isUp = (instance) => instance?.state?.status === "Running" || instance?.state?.status === "Starting";
+  const enabled = instances.filter((instance) => instance.enabled !== false);
+  return enabled.find(isUp) || enabled[0] || instances[0] || null;
 }
 
 async function fetchWidgetData(ctx, baseUrl) {

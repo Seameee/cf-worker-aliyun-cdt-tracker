@@ -216,6 +216,62 @@ const picked = await render(ctxFor("systemLarge", payload(), { CDT_TRACKER_INSTA
 const pickedRows = kids(picked).filter((child) => child.height === 26);
 check("instance selector shows one instance row", pickedRows.length === 1, `rows=${pickedRows.length}`);
 
+/* ------------------------- default instance choice ------------------------- */
+
+/** Build a payload where only the listed indexes are Running. */
+function payloadWithStatus(statuses) {
+  const base = payload();
+  return payload({
+    summary: {
+      ...base.summary,
+      runningCount: statuses.filter((status) => status === "Running").length,
+      stoppedCount: statuses.filter((status) => status === "Stopped").length,
+    },
+    instances: base.instances.map((instance, index) => ({
+      ...instance,
+      state: { ...instance.state, status: statuses[index] ?? "Stopped" },
+    })),
+  });
+}
+
+const featured = async (family, statuses, env = {}) =>
+  JSON.stringify(await render(ctxFor(family, payloadWithStatus(statuses), env)));
+
+// The reported case: first instance stopped, second instance running.
+for (const family of ["systemSmall", "systemMedium"]) {
+  const text = await featured(family, ["Stopped", "Running"]);
+  check(`${family}: features the running instance`, text.includes("（国内站）") && !text.includes("（国际站）"));
+}
+
+// The medium header keeps the fleet count while the card follows the running box.
+const mediumRunning = await featured("systemMedium", ["Stopped", "Running"]);
+check("systemMedium: header still counts 1/2 running", mediumRunning.includes("1/2 运行"));
+
+// Nothing running: fall back to the first enabled instance.
+for (const family of ["systemSmall", "systemMedium"]) {
+  const text = await featured(family, ["Stopped", "Stopped"]);
+  check(`${family}: falls back to the first instance`, text.includes("（国际站）"));
+}
+
+// A starting instance also counts as "current".
+const starting = await featured("systemMedium", ["Stopped", "Starting"]);
+check("systemMedium: treats Starting as current", starting.includes("（国内站）"));
+
+// An explicit selector still overrides the running instance.
+const overridden = await featured("systemMedium", ["Stopped", "Running"], { CDT_TRACKER_INSTANCE_ID: "i-aaa" });
+check("systemMedium: explicit selector overrides running", overridden.includes("（国际站）"));
+
+// A disabled running instance must not win over an enabled stopped one.
+const disabledRunning = payload({
+  summary: { totalInstances: 2, runningCount: 1, stoppedCount: 1, totalEstimatedUsd: 0.9, remainingBudgetUsd: 0.1, monthlyBudgetUsd: 1 },
+  instances: [
+    { ...payload().instances[0] },
+    { ...payload().instances[1], enabled: false, state: { ...payload().instances[1].state, status: "Running" } },
+  ],
+});
+const disabledText = JSON.stringify(await render(ctxFor("systemMedium", disabledRunning)));
+check("systemMedium: disabled instance never featured", disabledText.includes("（国际站）"));
+
 /* ------------------------------ lock screen ------------------------------ */
 
 for (const family of ["accessoryCircular", "accessoryRectangular", "accessoryInline"]) {
